@@ -1,0 +1,30 @@
+# Harness profile: everything the server needs to decide what the agent may do and see.
+# Values here are the DEFAULT profile. Other profiles override keys (deep-merged onto this file).
+name: default
+
+action:
+  max_translation_m: 0.15      # per motion call, distance from the MEASURED TCP to the target; farther -> rejected
+  max_rotation_rad: 1.6        # per motion call, |yaw change|; larger -> rejected
+  tcp_speed_mps: 0.12          # Cartesian interpolation speed of the TCP
+  max_duration_s: 3.0          # hard cap on one motion's execution time (sim seconds)
+  settle_s: 0.25               # hold the final target this long before measuring the result
+  gripper_timeout_s: 1.2       # max time a gripper command runs
+  guarded_default: false       # move_* stop on first unexpected contact when guarded=true
+  allow_full_orientation: false  # if false only top-down poses (yaw) are accepted
+
+perception:
+  image_width: 640
+  image_height: 480
+  overlay: pixel_grid          # none | pixel_grid
+  grid_step_px: 80             # pixel grid spacing; labels at image borders
+  mark_tcp: true               # draw a small crosshair at the projected TCP (robot proprioception)
+  probe: depth                 # depth | plane | off   (plane = ray / horizontal plane intersection, RGB-only)
+  images_after_action: true    # motion/gripper tools also return the default camera images
+  tactile: true                # report finger contact / "something between the fingers" from contact sensing
+
+episode:
+  max_actions: 200             # motion + gripper calls (observe/probe are free but logged)
+  max_wall_time_s: 2400        # from the first agent tool call
+  max_finish_attempts: 3       # finish(status="success") calls the judge; after this many failures the episode ends
+  finish_feedback: binary      # binary: agent is told pass/fail; none: told nothing until the end
+  realtime: true               # physics paced at real time (so the human watching the viewer sees true speed)
