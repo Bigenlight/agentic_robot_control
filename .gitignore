@@ -6,3 +6,4 @@ logs/
 *.egg-info/
 .DS_Store
 .bench/
+MUJOCO_LOG.TXT

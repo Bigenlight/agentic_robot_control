@@ -72,6 +72,11 @@ class Task(ABC):
     def table_height(self) -> float:
         """z of the table / work surface in the ROBOT BASE FRAME (used by plane-probe mode and floor guards)."""
 
+    def depth_hidden_geomgroups(self) -> list[int]:
+        """Geom groups to HIDE in the depth pass used by `probe` (e.g. translucent goal ghosts, which
+        are visible in RGB but must not be hit by the depth probe). Default: none."""
+        return []
+
     def settle_steps(self) -> int:
         """Physics steps to run after reset so objects come to rest before the episode starts."""
         return 300

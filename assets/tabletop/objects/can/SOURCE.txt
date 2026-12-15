@@ -1,0 +1,2 @@
+Copied from RoboCasa objaverse objects: robocasa/models/assets/objects/objaverse/can/can_6
+(NVIDIA PhysicalAI-Robotics-Manipulation-Objects-Kitchen-MJCF, CC BY 4.0). Only the files referenced by model.xml were copied; model.xml is unmodified.
