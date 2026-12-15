@@ -297,6 +297,19 @@ class SimRuntime:
         with self._lock:
             self._viewer = mujoco.viewer.launch_passive(self.model, self.data,
                                                         show_left_ui=False, show_right_ui=False)
+            # Initial free camera: in front of the work area looking back at the robot (like the agent's `front`
+            # camera), framed on the workspace instead of the whole floor. The user can still orbit/zoom freely.
+            try:
+                lo, hi = self.task.workspace_bounds()
+                centre = 0.5 * (np.asarray(lo, float) + np.asarray(hi, float))
+                centre[2] = self.task.table_height() + 0.08
+                cam = self._viewer.cam
+                cam.lookat[:] = self.robot.base_to_world(self.model, self.data, centre)
+                cam.distance = 1.35
+                cam.azimuth = 180.0
+                cam.elevation = -28.0
+            except Exception:  # noqa: BLE001 - cosmetic only
+                log.debug("could not set the initial viewer camera", exc_info=True)
         log.info("viewer window opened")
 
     def _viewer_step(self, now: float, next_sync: float) -> float:
