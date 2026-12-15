@@ -11,6 +11,12 @@ action:
   gripper_timeout_s: 1.2       # max time a gripper command runs
   guarded_default: false       # move_* stop on first unexpected contact when guarded=true
   allow_full_orientation: false  # if false only top-down poses (yaw) are accepted
+  too_far: clamp               # clamp: move max_translation_m along the line toward the target and report the rest
+                               # reject: refuse the whole request (Astranomy-style)
+  one_motion_per_turn: true    # reject a motion/finish that arrives < min_think_s after the previous action reply
+  min_think_s: 0.4             # (i.e. issued in the same batch, without looking at the previous result)
+  settle_max_s: 1.0            # after a motion, wait until joint speeds < settle_joint_speed (cap) before measuring
+  settle_joint_speed: 0.02     # rad/s
 
 perception:
   image_width: 640
