@@ -630,15 +630,16 @@ def run_one(cfg: RunConfig, seed: int, *, _server_cmd=None, _agent_cmd: list[str
 
     if cfg.dry_run:
         ws = ws_root / ws_name
+        io_dir = Path(cfg.bench_dir or isolation.BENCH_DIR) / "agent_io" / ws_name     # not created in a dry run
         spec = wsmod.mcp_server_spec(f"http://127.0.0.1:{cfg.port}", ws)
         binary = isolation.resolve_bin(cfg.client)
         if cfg.client == "claude":
-            agent_cmd = build_claude_cmd(prompt, cfg.model, cfg.effort, run_dir / "mcp.json", allow_bash=cfg.allow_bash,
+            agent_cmd = build_claude_cmd(prompt, cfg.model, cfg.effort, io_dir / "mcp.json", allow_bash=cfg.allow_bash,
                                          interactive=cfg.interactive, max_turns=cfg.max_turns, binary=binary)
             env = isolation.claude_env(cfg.effort, cfg.bench_dir)
         else:
             agent_cmd = build_codex_cmd(prompt, cfg.model, cfg.effort, ws, wsmod.codex_mcp_overrides(spec),
-                                        interactive=cfg.interactive, last_message=run_dir / "last_message.txt",
+                                        interactive=cfg.interactive, last_message=io_dir / "last_message.txt",
                                         binary=binary, sandbox=cfg.codex_sandbox)
             env = isolation.codex_env(cfg.bench_dir)
         out = {"run_id": run_id, "run_dir": str(run_dir), "workspace": str(ws), "prompt": prompt,

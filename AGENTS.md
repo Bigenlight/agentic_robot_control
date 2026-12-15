@@ -23,7 +23,7 @@ into each agent workspace outside the repo), plus the tool docs in `arc/harness/
   - Never expose privileged state (judge, object poses, admin endpoints) through agent tools.
   - Never modify `~/.claude` or `~/.codex`. Benchmarked agents use the clean homes in `.bench/`
     (`scripts/setup_bench_homes.sh`; holds credentials, gitignored, never commit). Codex also gets an empty
-    `HOME=.bench/codex_user_home` plus the flags in `arc/eval/isolation.py` (no connectors, skills, sub-agents,
+    `HOME=~/.cache/agentic_robot_control/codex_user_home` (outside the repo) plus the flags in `arc/eval/isolation.py` (no connectors, skills, sub-agents,
     web search); `python -m arc.eval preflight --model <slug>` shows what a Codex agent would see (no API call).
     Re-run it after every Codex update: the runner refuses to launch if the preflight finds a leak.
   - Benchmark hygiene (`arc/eval`): the admin token never reaches agents (0600 hand-over file, never env/argv);

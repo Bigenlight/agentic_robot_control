@@ -107,7 +107,7 @@ TUI는 terminal UI, 즉 터미널 안의 대화형 화면을 말한다.
   - Codex: `codex_preflight`(실행 전 점검 요약), `codex_model_catalog`(이 로그인에서 쓸 수 있는 slug).
 - `agent_events.jsonl`(Claude stream-json, Codex `--json`; base64 이미지는 실행 직후 크기만 적힌 자리표시로 바뀐다. 이미지
   원본은 `frames/`에 있다), `agent_stderr.txt`, `prompt.txt`, `agent_cmd.json`(실행 명령, workspace 경로, 격리 관련 환경 변수),
-  `mcp.json`, `server.log`, `workspace_notes.md`(에이전트가 쓴 notes.md 사본). Codex는 `codex_preflight.json`과
+  `mcp.json`과 `last_message.txt`(실제 파일은 `.bench/agent_io/<workspace id>/`에 있고 run 폴더에는 링크만 둔다. 에이전트의 `ps`에 run 이름이 드러나지 않게), `server.log`, `workspace_notes.md`(에이전트가 쓴 notes.md 사본). Codex는 `codex_preflight.json`과
   `codex_rollout.jsonl`(세션 기록. 다음 에이전트가 못 읽도록 `.bench/codex_home`에서 run 폴더로 옮김)도 남긴다.
 - `runs/results.csv`: 에피소드마다 한 줄. `report`는 (client, model, model_resolved, effort, capabilities, profile, harness_sha, task)
   묶음별로 시도 수, 성공률, 평균 progress, **TTS**(time to success: 첫 도구 호출부터 judge 성공까지)의 중앙값, 평균 action,
@@ -155,7 +155,7 @@ collab 항목, 추가 thread)도 hard 위반이다. 서브에이전트는 다른
   사용자 전역 `~/.claude/CLAUDE.md`는 로드되지 않는다.
 - **에이전트 환경 변수**(두 클라이언트 공통): 물려받은 `CLAUDE*`(상위 세션의 `CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT=xhigh`,
   `CLAUDE_CODE_*` 등), `ARC_*`, `CODEX_*`, 모델을 바꿔치기하는 `ANTHROPIC_MODEL`/`ANTHROPIC_DEFAULT_*`를 지운 뒤 러너 값만 넣는다.
-- **Codex CLI**: `CODEX_HOME=.bench/codex_home`(auth.json + 최소 config.toml)과 **`HOME=.bench/codex_user_home`(빈 폴더)**.
+- **Codex CLI**: `CODEX_HOME=.bench/codex_home`(auth.json + 최소 config.toml)과 **`HOME=~/.cache/agentic_robot_control/codex_user_home`(빈 폴더, 리포 밖)**.
   실제 HOME을 쓰면 Codex가 `~/.agents/skills`의 개인 스킬 23개를 모든 세션에 노출한다(검증함). 바이너리는
   `/usr/lib/chatgpt/resources/codex`(snap 0.114는 너무 오래됨. `ARC_CODEX_BIN`으로 바꿀 수 있음). 추가 격리 플래그(0.169에서
   `codex debug prompt-input`으로 검증):
