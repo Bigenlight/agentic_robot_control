@@ -70,7 +70,7 @@ TOOL_DOCS = {
         "request moves nothing, costs no action, and the reply says why. A target farther than the per-call "
         "distance limit is approached by exactly that limit along the line and the reply starts with PARTIAL "
         "and gives the remaining distance (call again) - in strict setups it is rejected instead (see "
-        "get_task_info). If `gripper` is given it runs after the motion, also after a guarded contact stop, but "
+        "get_task_info). If `gripper` is given it runs after the motion, also after a guarded contact stop (but 'close' only if the stop is within 1 cm of the target), "
         "not after a PARTIAL move. One motion per turn: a motion sent before you saw the previous action's "
         "result (e.g. several motions as parallel calls) is refused. Costs 1 action."
     ),
@@ -114,7 +114,8 @@ PARAM_DOCS = {
     "dz": "Change of TCP z [m] (+ = up). Default 0.",
     "dyaw": "Change of yaw [rad] (+ = counter-clockwise seen from above). Default 0.",
     "gripper": "'open' or 'close' after the motion (close = squeeze, a grasp attempt); also runs after a guarded "
-               "contact stop, not after a PARTIAL move. Null = leave as is.",
+               "contact stop ('close' only if that stop is within 1 cm of the target), not after a PARTIAL move. "
+               "Null = leave as is.",
     "guarded": "true = stop the motion at the first unexpected contact (e.g. when descending onto objects or "
                "the table). Null = harness default.",
     "command": "'open' or 'close'.",

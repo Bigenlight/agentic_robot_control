@@ -3,7 +3,7 @@
 Claude Code: CLAUDE_CONFIG_DIR=<repo>/.bench/claude_home (copied credentials or CLAUDE_CODE_OAUTH_TOKEN),
              trust seeded per workspace, --strict-mcp-config, env toggles that remove memory/skills/cron.
 Codex CLI:   CODEX_HOME=<repo>/.bench/codex_home (copied auth.json + minimal config.toml) AND
-             HOME=<repo>/.bench/codex_user_home (empty): with the real HOME, Codex loads the user's personal skills
+             HOME=~/.cache/agentic_robot_control/codex_user_home (empty): with the real HOME, Codex loads the user's personal skills
              from ~/.agents/skills. Further isolation flags (verified with `codex debug prompt-input`, 0.169):
                --disable apps            ChatGPT-account connectors (Gmail, Calendar, GitHub, Slack, ...) were exposed
                                          as deferred MCP namespaces `mcp__codex_apps__*` even in the clean home
@@ -73,9 +73,16 @@ def codex_home(bench_dir: Path | None = None) -> Path:
     return Path(bench_dir or BENCH_DIR) / "codex_home"
 
 
+CODEX_USER_HOME_DEFAULT = Path.home() / ".cache" / "agentic_robot_control" / "codex_user_home"
+
+
 def codex_user_home(bench_dir: Path | None = None) -> Path:
-    """Empty directory used as HOME for Codex (hides ~/.agents/skills and any other ~/ state)."""
-    return Path(bench_dir or BENCH_DIR) / "codex_user_home"
+    """Empty directory used as HOME for Codex (hides ~/.agents/skills and any other ~/ state).
+    Default: OUTSIDE the repo (~/.cache/agentic_robot_control/codex_user_home), so `~/..` from the agent's shell does
+    not lead into the repo or .bench/ (credentials, tokens). Tests pass an explicit bench_dir."""
+    if bench_dir is not None:
+        return Path(bench_dir) / "codex_user_home"
+    return Path(os.environ.get("ARC_CODEX_USER_HOME", CODEX_USER_HOME_DEFAULT))
 
 
 def claude_oauth_token(bench_dir: Path | None = None) -> str | None:

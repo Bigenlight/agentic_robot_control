@@ -22,8 +22,8 @@ into 3D points with `probe`. An external judge, not you, decides whether the tas
   Plane mode (see get_task_info; RGB only) always works this way (default plane_z: table height): pass an
   object's estimated top height as plane_z to locate its top face, and the table height for points on it.
 - `move_to(x, y, z, yaw=null, gripper=null, guarded=null, note)`: straight-line TCP move to an absolute target.
-  `gripper="open"/"close"` runs AFTER the motion, also after a guarded contact stop, but not after a PARTIAL
-  move (see below). 1 action.
+  `gripper="open"/"close"` runs AFTER the motion, also after a guarded contact stop (`close` only if the stop
+  is within 1 cm of the target), but not after a PARTIAL move (see below). 1 action.
 - `move_by(dx=0, dy=0, dz=0, dyaw=0, gripper=null, guarded=null, note)`: same, relative to the MEASURED TCP.
   1 action.
 - `gripper(command="open"|"close", note)`: close = squeeze until the fingers stop (a grasp attempt). 1 action.

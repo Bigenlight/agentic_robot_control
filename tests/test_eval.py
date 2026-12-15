@@ -538,13 +538,21 @@ def test_validity_and_progress():
     assert run_agent.assess_validity({**ok, "runner_stop_reason": "server_died"}) == (False, ["server_died"])
     assert run_agent.assess_validity({**ok, "n_agent_tool_calls": 0, "n_tool_calls": {}}) == (False, ["no_tool_calls"])
     assert run_agent.assess_validity({**ok, "n_agent_tool_calls": None, "n_tool_calls": {"observe": 2}})[0] is True
-    assert run_agent.assess_validity({**ok, "result_is_error": True}) == (False, ["api_error"])
+    # a generic error result (e.g. context window full) is the model's own failure; only real API/login text counts
+    assert run_agent.assess_validity({**ok, "result_is_error": True})[0] is True
+    api_txt = parse_logs.api_error_in(["API Error: 529 overloaded_error"])
+    if api_txt:
+        assert run_agent.assess_validity({**ok, "agent_errors": ["API Error: 529 overloaded_error"]}) == (False, ["api_error"])
+        # ...but not once the server had already ended the episode (judged outcome stands)
+        assert run_agent.assess_validity({**ok, "agent_errors": ["API Error: 529 overloaded_error"],
+                                          "end_reason": "finish_attempts_exhausted"})[0] is True
     assert run_agent.assess_validity({**ok, "result_is_error": True, "result_subtype": "error_max_turns"})[0] is True
     assert run_agent.assess_validity({**ok, "api_error_status": 529}) == (False, ["api_error"])
     assert run_agent.assess_validity({**ok, "api_error_status": 529, "success": True})[0] is True
     cx = {"client": "codex", "runner_stop_reason": "agent_exited", "n_agent_tool_calls": 0, "n_tool_calls": {},
           "n_turn_failed": 1}
-    assert run_agent.assess_validity(cx) == (False, ["no_tool_calls", "api_error"])
+    assert run_agent.assess_validity(cx) == (False, ["no_tool_calls"])
+    assert run_agent.assess_validity({**cx, "n_agent_tool_calls": 3})[0] is True     # turn.failed alone: model failure
     assert run_agent.episode_progress({"judge_final": {"progress": 0.6667}}) == 0.6667
     assert run_agent.episode_progress({"progress": 1}) == 1.0 and run_agent.episode_progress({}) is None
 

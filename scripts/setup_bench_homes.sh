@@ -5,7 +5,7 @@
 #   .bench/claude_home : CLAUDE_CONFIG_DIR for benchmarked Claude Code (copied .credentials.json,
 #                        .claude.json with onboarding done; the runner adds per-workspace trust entries)
 #   .bench/codex_home  : CODEX_HOME for benchmarked Codex CLI (copied auth.json + minimal config.toml)
-#   .bench/codex_user_home : empty HOME for Codex (with the real HOME, Codex loads ~/.agents/skills)
+#   ~/.cache/agentic_robot_control/codex_user_home : empty HOME for Codex (outside the repo) (with the real HOME, Codex loads ~/.agents/skills)
 #
 # Alternative to copying Claude credentials: run `claude setup-token` once and save the printed long-lived token
 # to .bench/claude_oauth_token (chmod 600); the runner then exports CLAUDE_CODE_OAUTH_TOKEN instead.
@@ -15,7 +15,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BENCH="$REPO/.bench"
 CC="$BENCH/claude_home"
 CH="$BENCH/codex_home"
-CUH="$BENCH/codex_user_home"
+CUH="${ARC_CODEX_USER_HOME:-$HOME/.cache/agentic_robot_control/codex_user_home}"
 mkdir -p "$CC" "$CH" "$CUH"
 chmod 700 "$BENCH" "$CC" "$CH" "$CUH"
 

@@ -52,7 +52,11 @@ TURN_LIMITED_TOOLS = ACTION_TOOLS | {"finish"}   # profile action.one_motion_per
 HOME_JOINT_SPEED = 0.8       # rad/s average joint speed of go_home (min-jerk peak = 1.875x)
 REACHED_TOL_M = 0.01         # "reached target" if the measured TCP ends within this distance
 YAW_REPORT_TOL = 0.05        # report the yaw error when it exceeds this [rad]
-DIST_TOL_M = 1e-6            # tolerance of the per-call distance limit
+DIST_TOL_M = 1e-6            # tolerance of the per-call distance limit (reject mode)
+CLAMP_SLACK_M = 0.005        # clamp mode: a target at most this much beyond the limit is reached in full
+                             # (agents compute targets from a TCP printed to 3 decimals)
+CLOSE_AFTER_STOP_TOL_M = 0.01  # after a contact/blocked stop, "close" runs only this close to the target
+                               # (or when the palm touched first, i.e. the object is between the fingers)
 WRIST_WARN_MARGIN = 0.35     # rad: warn when a move leaves the wrist joint this close to its limit
 PNG_COMPRESS_LEVEL = 1       # ~5x faster than PIL's default 6 for ~10% larger files (pixels identical)
 PROBE_MAX_POINTS = 8
@@ -783,7 +787,8 @@ class ToolService:
                 "workspace", snap)
         # 2) distance limit from the MEASURED TCP: clamp (PARTIAL move toward the target) or reject
         dist = float(np.linalg.norm(requested - m.pos))
-        partial = dist > A.max_translation_m + DIST_TOL_M
+        slack = CLAMP_SLACK_M if A.too_far == "clamp" else DIST_TOL_M
+        partial = dist > A.max_translation_m + slack
         target = requested
         if partial:
             if A.too_far != "clamp":
@@ -837,10 +842,22 @@ class ToolService:
                              "(PARTIAL move).")
             elif st in ("done", "contact", "blocked"):
                 self._settle()
-                g = self._gripper_motion(a.gripper)
-                privileged["gripper_outcome"] = g.status
-                after = "" if st == "done" else (" after the contact stop" if st == "contact" else " where the arm stopped")
-                grip_text = f" Then gripper {a.gripper}{after}: done in {g.sim_time_s:.2f} s sim."
+                short_m = 0.0
+                if st != "done":
+                    short_m = float(np.linalg.norm(self._measure(self.rt.snapshot()).pos - target))
+                first_part = self._contact_part(outcome.contact) if outcome.contact else ""
+                if (a.gripper == "close" and st != "done" and short_m > CLOSE_AFTER_STOP_TOL_M
+                        and first_part != "palm"):
+                    # a finger stopped on something 1+ cm before the grasp pose (an object's top edge or a
+                    # neighbour): closing here would grab the wrong thing or nothing
+                    grip_text = (f" The gripper command (close) was NOT run: the arm stopped {short_m:.3f} m short "
+                                 "of the target because a finger touched something; closing there would not grasp "
+                                 "the intended object. Re-check the images, re-centre, and try again.")
+                else:
+                    g = self._gripper_motion(a.gripper)
+                    privileged["gripper_outcome"] = g.status
+                    after = "" if st == "done" else (" after the contact stop" if st == "contact" else " where the arm stopped")
+                    grip_text = f" Then gripper {a.gripper}{after}: done in {g.sim_time_s:.2f} s sim."
             else:
                 grip_text = f" The gripper command ({a.gripper}) was skipped because the motion was cancelled."
         if st == "contact":
@@ -1015,7 +1032,7 @@ class ToolService:
             f"- guarded=true stops a move at the first NEW contact of the gripper (or of a held object) with "
             f"anything (default: {'true' if A.guarded_default else 'false'}).",
             "- gripper=\"open\"/\"close\" on move_to / move_by runs AFTER the arm motion, also after a guarded "
-            "contact stop" + (" (not after a PARTIAL move)." if A.too_far == "clamp" else "."),
+            "contact stop ('close' only when that stop is within 0.01 m of the target, or the palm touched first)" + (" (not after a PARTIAL move)." if A.too_far == "clamp" else "."),
             *turn_txt,
             "- note (required, >= 3 characters) on every action and on finish: one sentence on what you see and "
             "why you act.",

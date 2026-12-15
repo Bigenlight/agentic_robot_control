@@ -42,8 +42,11 @@ DEFAULT_RUNS_DIR = REPO_ROOT / "runs"
 CLAUDE_TOOLS = ["Read", "Write", "Edit", "Glob", "Grep"]
 # Files whose text reaches the agent (tool descriptions, replies, get_task_info, CLI help): part of harness_sha.
 HARNESS_SOURCE_FILES = ["arc/harness/client.py", "arc/harness/mcp_server.py", "arc/harness/cli.py",
-                        "arc/server/tools.py"]
+                        "arc/server/tools.py", "arc/control/motion.py", "arc/perception/camera.py"]
 INVALID_STOP_REASONS = ("server_died", "interrupted")
+# Server-side end reasons: once one of these is recorded the judged outcome stands, whatever the agent does next.
+EPISODE_END_REASONS = ("success", "give_up", "finish_claimed", "max_actions", "finish_attempts_exhausted",
+                       "max_wall_time")
 
 
 @dataclass
@@ -670,6 +673,15 @@ def run_one(cfg: RunConfig, seed: int, *, _server_cmd=None, _agent_cmd: list[str
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "prompt.txt").write_text(prompt + "\n")
     ws = wsmod.create_workspace(ws_name, ws_root)
+    # Files whose paths appear in the agent's process arguments (MCP config, Codex last message) live in a private dir
+    # named by the same opaque id, so `ps` inside the agent does not reveal the run id (task, seed); run_dir gets links.
+    io_dir = Path(cfg.bench_dir or isolation.BENCH_DIR) / "agent_io" / ws_name
+    io_dir.mkdir(parents=True, exist_ok=True)
+    for _n in ("mcp.json", "last_message.txt"):
+        try:
+            (run_dir / _n).symlink_to(io_dir / _n)
+        except OSError:
+            pass
     preflight: dict = {}
     if cfg.client == "codex" and _agent_cmd is None:
         preflight = _codex_checks(cfg, binary, env, ws, iso_args, run_dir)
@@ -689,7 +701,7 @@ def run_one(cfg: RunConfig, seed: int, *, _server_cmd=None, _agent_cmd: list[str
         health = server.start(cfg.health_timeout_s)
         spec = wsmod.mcp_server_spec(server.url, ws)
         if cfg.client == "claude":
-            mcp_path = wsmod.write_claude_mcp_config(run_dir / "mcp.json", spec)
+            mcp_path = wsmod.write_claude_mcp_config(io_dir / "mcp.json", spec)
             if _agent_cmd is None:
                 isolation.seed_claude_trust(ws, cfg.bench_dir)
             cmd = _agent_cmd or build_claude_cmd(prompt, cfg.model, cfg.effort, mcp_path, allow_bash=cfg.allow_bash,
@@ -699,7 +711,7 @@ def run_one(cfg: RunConfig, seed: int, *, _server_cmd=None, _agent_cmd: list[str
                 isolation.seed_codex_trust(ws, cfg.bench_dir)
             cmd = _agent_cmd or build_codex_cmd(prompt, cfg.model, cfg.effort, ws, wsmod.codex_mcp_overrides(spec),
                                                 interactive=cfg.interactive,
-                                                last_message=run_dir / "last_message.txt", binary=binary,
+                                                last_message=io_dir / "last_message.txt", binary=binary,
                                                 sandbox=cfg.codex_sandbox, isolation_args=iso_args)
         (run_dir / "agent_cmd.json").write_text(json.dumps(
             {"cmd": [("<prompt>" if c == prompt else c) for c in cmd], "cwd": str(ws), "env_set": _env_record(env),
@@ -861,15 +873,16 @@ def assess_validity(r: dict) -> tuple[bool, list[str]]:
     n_server = sum(v for v in ntc.values() if isinstance(v, (int, float))) if isinstance(ntc, dict) else (ntc or 0)
     if not (r.get("n_agent_tool_calls") or 0) and not n_server:
         reasons.append("no_tool_calls")
-    api = False
-    if r.get("api_error_status"):
-        api = True
-    if r.get("client") == "claude" and r.get("result_is_error") is True and \
-            r.get("result_subtype") not in ("error_max_turns", "error_max_budget_usd"):
-        api = True
-    if r.get("n_turn_failed"):
-        api = True
-    if api and r.get("success") is not True:
+    # An API/login/model-availability failure makes the trial invalid only if (a) the error text really looks like
+    # one (API_ERROR_PATTERN) and (b) the episode had not already ended on the server side: a failure after the
+    # episode ended (runner stop, context exhaustion after a judged result) does not change the judged outcome, and
+    # a generic turn failure (e.g. context window full) is a real model failure, not an infrastructure problem.
+    episode_ended = r.get("end_reason") in EPISODE_END_REASONS
+    texts = list(r.get("agent_errors") or [])
+    if r.get("agent_final_message"):
+        texts.append(r["agent_final_message"])
+    api = bool(r.get("api_error_status")) or parse_logs.api_error_in(texts) is not None
+    if api and not episode_ended and r.get("success") is not True:
         reasons.append("api_error")
     return (not reasons), reasons
 
