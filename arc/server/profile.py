@@ -20,6 +20,7 @@ import yaml
 PROFILES_DIR = Path(__file__).resolve().parents[2] / "harness" / "profiles"
 
 _ENUMS = {
+    ("action", "too_far"): {"clamp", "reject"},
     ("perception", "overlay"): {"none", "pixel_grid"},
     ("perception", "probe"): {"depth", "plane", "off"},
     ("episode", "finish_feedback"): {"binary", "none"},
@@ -47,6 +48,11 @@ class ActionCfg:
     gripper_timeout_s: float
     guarded_default: bool
     allow_full_orientation: bool
+    too_far: str                 # "clamp": move max_translation_m toward a too-far target (PARTIAL); "reject"
+    one_motion_per_turn: bool    # refuse a motion/finish issued < min_think_s after the previous action reply
+    min_think_s: float
+    settle_max_s: float          # after a motion wait (at most this long) until the arm joints are slow ...
+    settle_joint_speed: float    # ... i.e. every arm joint speed < this [rad/s], then measure
 
 
 @dataclass(frozen=True)
@@ -140,4 +146,6 @@ def load_profile(name_or_path: str = "default") -> Profile:
     )
     if prof.action.max_translation_m <= 0 or prof.action.tcp_speed_mps <= 0:
         raise ValueError("profile action.max_translation_m and action.tcp_speed_mps must be > 0")
+    if prof.action.min_think_s < 0 or prof.action.settle_max_s < 0 or prof.action.settle_joint_speed <= 0:
+        raise ValueError("profile action.min_think_s / settle_max_s must be >= 0 and settle_joint_speed > 0")
     return prof

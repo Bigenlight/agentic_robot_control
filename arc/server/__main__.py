@@ -6,6 +6,9 @@
 Prints exactly one line "ARC server ready on http://127.0.0.1:<port> task=<task>" to stdout when ready
 (logs go to stderr). `--port 0` picks a free port (the ready line shows it). Stop with Ctrl-C, SIGTERM or
 POST /admin/shutdown; the process exits via os._exit after cleanup (passive-viewer segfault gotcha).
+
+Admin token: if the environment variable ARC_ADMIN_TOKEN is set (the eval runner generates one) it is used
+and NOT written to disk; otherwise (manual runs) a random token is written to <run_dir>/admin_token.
 """
 from __future__ import annotations
 
@@ -67,8 +70,19 @@ def _serve(args: argparse.Namespace, log: logging.Logger) -> int:
     run_dir = Path(args.run_dir or Path("runs") / (
         f"{time.strftime('%Y%m%d-%H%M%S')}_{re.sub(r'[^A-Za-z0-9_-]+', '_', args.task)}_s{args.seed}"))
     trace = TraceWriter(run_dir)
-    token = secrets.token_hex(16)
-    trace.write_admin_token(token)
+    token = os.environ.pop("ARC_ADMIN_TOKEN", "").strip()   # pop: never inherited by anything we start
+    # Preferred: ARC_ADMIN_TOKEN_FILE = a file the runner wrote; read it and delete it immediately, so the token is
+    # neither on disk nor visible in /proc/<pid>/environ for the rest of the run.
+    token_file = os.environ.pop("ARC_ADMIN_TOKEN_FILE", "").strip()
+    if token_file and not token:
+        try:
+            token = Path(token_file).read_text().strip()
+        finally:
+            Path(token_file).unlink(missing_ok=True)
+    token_from_env = bool(token)
+    if not token_from_env:
+        token = secrets.token_hex(16)
+        trace.write_admin_token(token)
 
     log.info("building task %s (seed %d, profile %s, %s, %s)", args.task, args.seed, profile.name,
              "headless" if args.no_viewer else "viewer", "real-time" if realtime else "fast motions")
@@ -99,7 +113,8 @@ def _serve(args: argparse.Namespace, log: logging.Logger) -> int:
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
 
-    log.info("run dir: %s (admin token in %s)", trace.run_dir, trace.run_dir / "admin_token")
+    log.info("run dir: %s (admin token %s)", trace.run_dir,
+             "from ARC_ADMIN_TOKEN(_FILE), not kept on disk" if token_from_env else f"in {trace.run_dir / 'admin_token'}")
     print(f"ARC server ready on http://127.0.0.1:{port} task={args.task}", flush=True)
     try:
         rt.run()   # physics loop on the main thread until request_stop()

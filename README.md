@@ -36,7 +36,7 @@
 ```bash
 cd ~/Downloads/agentic_robot_control
 # 0) 의존성: .venv 이미 있음 (uv sync). 모든 명령은 .venv/bin/python 사용
-# 1) 격리된 에이전트 홈 준비 (한 번만; ~/.claude, ~/.codex는 읽기/복사만 함)
+# 1) 격리된 에이전트 홈 준비 (한 번만; ~/.claude, ~/.codex는 읽기/복사만 함. 끝에 Codex 격리 점검도 실행)
 scripts/setup_bench_homes.sh
 # 2) 태스크 목록
 .venv/bin/python -m arc.eval list-tasks -v
@@ -55,17 +55,26 @@ scripts/agent_interactive.sh cube_triple/task1_single_pnp sonnet claude
     --task cube_triple/task1_single_pnp --seed 0 --trials 3
 MODELS="sonnet opus fable" TASKS="cube_triple/task1_single_pnp tabletop/apple_in_bowl" TRIALS=3 \
     scripts/bench_claude.sh            # 모델 × 태스크 × 시도 반복, 끝나면 report 출력
-# 6) 결과 표
-.venv/bin/python -m arc.eval report            # --only-clean: 무결성 위반 시도 제외
+# 6) 결과 표 (무효 시도는 기본으로 빠짐)
+.venv/bin/python -m arc.eval report            # --only-clean: 무결성 위반 제외, --include-invalid: 무효 시도 포함
+# 7) Codex 격리 점검 (API 호출 없음): 모델이 보게 될 도구/스킬/서브에이전트를 렌더링해 확인
+.venv/bin/python -m arc.eval preflight --model gpt-6-luna
 ```
 
 TUI는 terminal UI, 즉 터미널 안의 대화형 화면을 말한다.
 
 `arc.eval run`의 주요 옵션: `--client claude|codex`, `--model`, `--effort low`, `--task`, `--seed`, `--profile default|strict`,
 `--trials N`(시드 S..S+N-1을 순서대로 실행), `--no-viewer`, `--interactive`, `--timeout-s`(기본값은 프로파일의
-`max_wall_time_s` + 300초), `--port 8765`, `--allow-bash`(Claude에 Bash 도구 추가, 기본은 꺼짐), `--keep-server`,
+`max_wall_time_s` + 300초), `--port 8765`, `--allow-bash`(Claude에 Bash 도구 추가, 기본은 꺼짐. Codex와 셸 조건을 맞춘
+비교용), `--codex-sandbox bypass|workspace-write`(Codex 셸 샌드박스, 기본 bypass; 아래 격리 절 참고),
+`--allow-unknown-model`(Codex: 이 로그인의 모델 목록에 없는 slug도 실행), `--keep-server`,
 `--grace-s 90`(에피소드가 끝난 뒤 에이전트가 스스로 종료하도록 기다리는 시간), `--max-turns`, `--dry-run`(실행하지 않고
-명령과 프롬프트만 출력).
+실제로 실행될 바이너리 경로, 명령, 환경 변수, 프롬프트만 출력).
+
+중단: Ctrl-C, SIGTERM, SIGHUP 모두 같은 경로로 처리한다. 에이전트와 서버를 정리하고 부분 결과(`valid=false`,
+`invalid_reasons=["interrupted"]`)를 남긴 뒤 종료 코드 130으로 끝난다. 서버와 에이전트 프로세스에는 `PR_SET_PDEATHSIG`
+(부모 프로세스가 죽으면 자식에게 신호를 보내는 Linux 기능)를 걸어 두어, 러너가 강제 종료(SIGKILL)되어도 함께 종료된다.
+`scripts/bench_*.sh`는 종료 코드 130을 받거나 신호를 받으면 반복을 멈춘다.
 
 ### 태스크 (task)
 | 이름 | 로봇 | 내용 |
@@ -76,21 +85,41 @@ TUI는 terminal UI, 즉 터미널 안의 대화형 화면을 말한다.
 ## 결과 파일과 지표 (metrics)
 
 `runs/<YYYYmmdd_HHMMSS>_<client>-<model>-<effort>_<task>_s<seed>/`
-- `trace.jsonl`: 도구 호출 하나당 한 줄(인자, 응답, 시간, 특권 judge 스냅샷). `frames/`에는 에이전트가 실제로 본 PNG가 그대로 저장된다.
+- `trace.jsonl`: 도구 호출 하나당 한 줄(인자, 응답, 시간). `frames/`에는 에이전트가 실제로 본 PNG가 그대로 저장된다.
+  특권 judge 스냅샷은 에피소드 중에는 메모리에만 두고, 끝난 뒤 `judge_trace.jsonl`에 쓴다.
 - `episode.json`: 서버가 집계한 값. `success`, `end_reason`, `time_to_success_s`, `n_actions`, `n_grasp_attempts`,
   `n_finish_attempts`, `n_rejected`, `n_guarded_stops`, 도구별 호출 수.
 - `result.json`: episode.json + client/model/effort/prompt, `wall_time_s`(에이전트 프로세스 시간), 에이전트 종료 코드와 종료 사유,
-  사용량(Claude: `total_cost_usd`, `num_turns`, `usage`, `duration_ms` / Codex: `turn.completed` usage 합계),
-  에이전트 로그 기준 도구 호출 수, 무결성 플래그(integrity flags), `harness_sha`(하네스 문서 버전 해시).
-- `agent_events.jsonl`(Claude stream-json, Codex `--json`), `agent_stderr.txt`, `prompt.txt`, `agent_cmd.json`, `mcp.json`,
-  `server.log`, `workspace_notes.md`(에이전트가 쓴 notes.md 사본).
-- `runs/results.csv`: 에피소드마다 한 줄. `report`가 (client, model, effort, task)별로 시도 수, 성공률,
-  **TTS**(time to success: 첫 도구 호출부터 judge 성공까지)의 중앙값, 평균 action, grasp, finish 시도, 도구 호출 수, 비용, 토큰을 표로 낸다.
+  사용량(Claude: `total_cost_usd`, `num_turns`, `usage`, `duration_ms` / Codex: `turn.completed` usage 합계. 러너가 턴 도중에
+  Codex를 멈춘 경우에는 세션 rollout의 누적 `token_count`를 쓴다), 에이전트 로그 기준 도구 호출 수, 무결성 플래그(integrity flags).
+  추가 필드:
+  - `valid` / `invalid_reasons`: 이 시도가 "요청한 모델의 실제 시도"인지. 무효 = 러너 중단(`interrupted`), 시뮬레이터 서버 죽음
+    (`server_died`), API·로그인·모델 사용 불가 오류(`api_error`, 이미 judge 성공한 경우는 제외), 도구 호출이 하나도 없음
+    (`no_tool_calls`). timeout이나 예산 소진은 에이전트의 실패이므로 유효하다. 무결성 위반은 무효가 아니라 따로 표시한다.
+  - `capabilities`: 로봇 도구 외에 에이전트가 가진 능력. `files`(Claude 기본: Read/Write/Edit/Glob/Grep) 또는
+    `files+shell`(Claude `--allow-bash`, Codex는 항상). `sandbox`: 에이전트 명령의 OS 샌드박스(`none` 또는 `workspace-write`).
+  - `n_shell_commands`(셸 명령 수), `progress`(judge 진행도 0..1), `model_resolved`와 `model_resolved_source`(Claude는 로그의
+    `modelUsage`, Codex는 세션 rollout의 `turn_context.model`), `result_subtype`, `result_is_error`, `api_error_status`,
+    `permission_denials`, `n_turn_failed`, `n_batched_rejected`, `n_partial_moves`.
+  - `harness_sha` + `harness_parts`: 에이전트가 볼 수 있는 모든 것의 해시. 공유 지시문, 패밀리 힌트, 프롬프트, 도구 설명과
+    MCP 스키마(`arc/harness/client.py`, `mcp_server.py`, `cli.py`), 서버 응답 문구(`arc/server/tools.py`), 장면 텍스트(지시문, 로봇과
+    카메라 설명, 경계), 프로파일(resolved).
+  - Codex: `codex_preflight`(실행 전 점검 요약), `codex_model_catalog`(이 로그인에서 쓸 수 있는 slug).
+- `agent_events.jsonl`(Claude stream-json, Codex `--json`; base64 이미지는 실행 직후 크기만 적힌 자리표시로 바뀐다. 이미지
+  원본은 `frames/`에 있다), `agent_stderr.txt`, `prompt.txt`, `agent_cmd.json`(실행 명령, workspace 경로, 격리 관련 환경 변수),
+  `mcp.json`, `server.log`, `workspace_notes.md`(에이전트가 쓴 notes.md 사본). Codex는 `codex_preflight.json`과
+  `codex_rollout.jsonl`(세션 기록. 다음 에이전트가 못 읽도록 `.bench/codex_home`에서 run 폴더로 옮김)도 남긴다.
+- `runs/results.csv`: 에피소드마다 한 줄. `report`는 (client, model, model_resolved, effort, capabilities, profile, harness_sha, task)
+  묶음별로 시도 수, 성공률, 평균 progress, **TTS**(time to success: 첫 도구 호출부터 judge 성공까지)의 중앙값, 평균 action,
+  grasp, finish 시도, 도구 호출 수, 셸 명령 수, 비용, 토큰을 표로 낸다. 하네스 버전, 프로파일, 도구 조건이 다른 시도는 섞이지
+  않는다. 무효 시도는 기본으로 빼고 개수만 알려 준다(`--include-invalid`로 포함).
   토큰은 Claude는 input+output+cache, Codex는 input+output으로 센다. Codex는 ChatGPT 로그인이라 비용 정보가 없다.
 
 **무결성 플래그 (integrity flags)**: 에이전트 로그에서 다음을 검사한다. workspace 밖 경로에 대한 Read/Glob/Grep/Write,
 셸 명령으로 시뮬레이터 내부(`arc/server`, `.venv`, `episode.json`, `admin_token` 등)에 접근, 시뮬레이터 HTTP를 직접 호출
 (`curl 127.0.0.1...`), 허용되지 않은 도구(Bash 미허용인데 사용, WebSearch 등), 추가 MCP 서버 연결, 로봇 MCP 연결 실패.
+**서브에이전트 활동**(Claude의 Agent/Task 도구나 sidechain 메시지, `subagent_stats.spawned>0`, Codex의 collaboration 도구,
+collab 항목, 추가 thread)도 hard 위반이다. 서브에이전트는 다른 모델을 쓸 수 있어 요청한 모델의 측정이 아니게 되기 때문이다.
 이런 hard 위반이 하나라도 있으면 `integrity_ok=false`가 된다.
 
 ## 하네스 설계 요약 (harness design)
@@ -123,13 +152,42 @@ TUI는 terminal UI, 즉 터미널 안의 대화형 화면을 말한다.
   `CLAUDE_CODE_OAUTH_TOKEN`을 대신 사용), 실행 전마다 workspace trust 등록, `--strict-mcp-config --mcp-config`(로봇 서버만 연결),
   `--tools Read,Write,Edit,Glob,Grep`(Bash, WebFetch, Agent 없음), `--disable-slash-commands`,
   `--permission-mode bypassPermissions`, 환경 변수 `CLAUDE_CODE_DISABLE_AUTO_MEMORY/BUNDLED_SKILLS/CRON=1`.
-  상위 Claude 세션의 `CLAUDE_CODE_*` 환경 변수는 제거한다. 사용자 전역 `~/.claude/CLAUDE.md`는 로드되지 않는다.
-- **Codex CLI**: `CODEX_HOME=.bench/codex_home`(auth.json + 최소 config.toml), 바이너리는 `/usr/lib/chatgpt/resources/codex`
-  (snap 0.114는 너무 오래됨. `ARC_CODEX_BIN`으로 바꿀 수 있음), MCP는 `-c mcp_servers.robot.*`로 등록하고
-  `default_tools_approval_mode="approve"`를 준다(이게 없으면 action 도구가 승인 대기에 걸려 실패함). 그 밖에 `--json`,
-  `--skip-git-repo-check`, `--ephemeral`, `-C <workspace>`, `--dangerously-bypass-approvals-and-sandbox`를 쓴다.
-- workspace는 repo **밖**에 있고 `git init`으로 만든다. 그래서 Codex는 workspace를 프로젝트 루트로 보고
-  상위 디렉터리의 `~/AGENTS.md`를 읽지 않는다. Claude는 workspace의 `CLAUDE.md`만 프로젝트 지시문으로 읽는다.
+  사용자 전역 `~/.claude/CLAUDE.md`는 로드되지 않는다.
+- **에이전트 환경 변수**(두 클라이언트 공통): 물려받은 `CLAUDE*`(상위 세션의 `CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT=xhigh`,
+  `CLAUDE_CODE_*` 등), `ARC_*`, `CODEX_*`, 모델을 바꿔치기하는 `ANTHROPIC_MODEL`/`ANTHROPIC_DEFAULT_*`를 지운 뒤 러너 값만 넣는다.
+- **Codex CLI**: `CODEX_HOME=.bench/codex_home`(auth.json + 최소 config.toml)과 **`HOME=.bench/codex_user_home`(빈 폴더)**.
+  실제 HOME을 쓰면 Codex가 `~/.agents/skills`의 개인 스킬 23개를 모든 세션에 노출한다(검증함). 바이너리는
+  `/usr/lib/chatgpt/resources/codex`(snap 0.114는 너무 오래됨. `ARC_CODEX_BIN`으로 바꿀 수 있음). 추가 격리 플래그(0.169에서
+  `codex debug prompt-input`으로 검증):
+  - `--disable apps`: 깨끗한 CODEX_HOME에서도 ChatGPT 계정의 커넥터(Gmail, Calendar, GitHub, Slack 등 204개 도구)가
+    `mcp__codex_apps__*` 지연 로드(deferred) 도구로 보였다. 이 플래그로 사라진다. `--disable plugins`: 플러그인 추천 목록 제거.
+  - `-c agents.enabled=false`: 서브에이전트 도구(`spawn_agent`, `followup_task`, `wait_agent` 등) 제거. 모델 목록에서
+    `multi_agent_version=v2`인 모델(gpt-6-luna, gpt-5.6-terra)은 이 도구를 받는데, `--disable multi_agent(_v2)`로는 안 없어진다.
+  - `-c skills.bundled.enabled=false`(기본 내장 스킬 imagegen, skill-installer 등 제거; Claude의 BUNDLED_SKILLS=1과 같은 조건),
+    `-c web_search="disabled"`, `--disable image_generation`.
+  - MCP는 `-c mcp_servers.robot.*`로 등록하고 `default_tools_approval_mode="approve"`를 준다(이게 없으면 action 도구가 승인
+    대기에 걸려 실패함). 그 밖에 `--json`, `--skip-git-repo-check`, `-C <workspace>`.
+  - **사전 점검(preflight)**: 매 실행 전에 같은 플래그로 `codex debug prompt-input`(모델이 첫 턴에 보는 입력을 렌더링,
+    API 호출 없음)을 돌려, CODEX_HOME 밖의 스킬, 커넥터 도구, 서브에이전트 도구, workspace 밖의 AGENTS.md가 하나라도 보이면
+    아무것도 띄우지 않고 실패한다. 결과는 `codex_preflight.json`. 모델 slug도 `codex debug models`(이 로그인의 모델 목록)로
+    먼저 확인한다. 이 점검을 직접 해 보려면 `python -m arc.eval preflight --model <slug>`.
+  - 남는 도구: `exec`(JavaScript로 도구를 호출하는 Codex의 기본 방식. 안에 셸 `exec_command`, `apply_patch`, `view_image`,
+    MCP 리소스 도구), `wait`, `request_user_input`, (gpt-6-luna) `clock.sleep`, 그리고 로봇 MCP 도구.
+  - **샌드박스**: 기본은 `--dangerously-bypass-approvals-and-sandbox`(샌드박스 없음). `--codex-sandbox workspace-write`
+    (`-s workspace-write`, 쓰기는 workspace와 /tmp만, 셸 명령은 네트워크 차단)를 시험했다. 로봇 MCP 서버는 샌드박스 밖에서
+    돌기 때문에 정상 동작했다(실제 호출로 확인). 그러나 이 머신에서는 Codex의 bubblewrap 샌드박스 자체가 시작하지
+    못한다(`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`. 원인은
+    `kernel.apparmor_restrict_unprivileged_userns=1`로 비특권 user namespace가 막혀 있기 때문). 그래서 에이전트의 셸 명령이
+    전부 실패하므로 기본값은 bypass다. workspace-write를 고르면 러너가 실행 전에 `codex sandbox ... -- true`로 자가 점검하고,
+    실패하면 실행하지 않는다.
+- **workspace**: repo **밖**(`~/.cache/agentic_robot_control/workspaces/<무작위 16자 id>`)에 있고 `git init`으로 만든다.
+  이름이 무작위라 에이전트가 자기 cwd에서 태스크, 모델, run id를 알 수 없다. id와 run의 대응은 run 폴더(`result.json`의
+  `workspace`, `agent_cmd.json`의 `cwd`)에만 있다. git 루트이므로 Codex는 상위 디렉터리의 `~/AGENTS.md`를 읽지 않는다(preflight가
+  매번 확인). Claude는 workspace의 `CLAUDE.md`만 프로젝트 지시문으로 읽는다.
+- **admin 토큰**(러너가 judge 상태를 묻는 `/admin/*` 열쇠): 러너가 만들어 메모리에 두고, `.bench/tokens/<무작위>`(0600)
+  파일로 서버에 넘긴다(`ARC_ADMIN_TOKEN_FILE`). 서버는 시작할 때 읽고 바로 지운다. 그래서 실행 중에는 디스크에도,
+  `/proc/<pid>/environ`(같은 사용자의 프로세스가 읽을 수 있는 환경 변수)에도 토큰이 없다. `--keep-server`일 때만 에피소드가
+  끝난 뒤 `run_dir/admin_token`에 쓴다. 토큰을 모르는 예전 서버가 직접 `admin_token`을 쓴 경우에는 그 파일을 쓴다.
 - 인증 주의: 복사한 credentials는 원래 로그인과 refresh token을 공유한다. 한쪽이 로그아웃되면
   `scripts/setup_bench_homes.sh`를 다시 실행하거나 `claude setup-token`으로 만든 토큰을 `.bench/claude_oauth_token`에 저장한다.
   `.bench/`는 gitignore되어 있다(자격 증명 포함).
@@ -141,12 +199,17 @@ TUI는 terminal UI, 즉 터미널 안의 대화형 화면을 말한다.
 MODELS="<slug1> <slug2>" TRIALS=3 scripts/bench_codex.sh
 .venv/bin/python -m arc.eval run --client codex --model <slug> --interactive --task tabletop/apple_in_bowl
 ```
-- **모델 slug(모델 식별 문자열) 주의**: "sol"과 "astra"는 현재 ChatGPT 로그인에서 해당 slug를 찾을 수 없었다
-  (`gpt-6-sol`, `gpt-5.6-sol`, `gpt-6-astra`는 "not supported when using Codex with a ChatGPT account"로 거부됨).
-  이 계정에서 확인된 slug는 `gpt-6-luna`, `gpt-5.6-luna`, `gpt-5.6-terra` 등이다. 정확한 slug를 `--model`로 그대로 넘기면 된다.
-- Codex는 비용 필드가 없어 `cost_usd`가 비고, 토큰과 벽시계 시간만 기록된다. 셸 도구는 끌 수 없어서 대신 무결성 플래그로 감시한다.
-- 대화형(`--interactive`) Codex는 TUI 세션 기록(`.bench/codex_home/sessions/**/rollout-*.jsonl`)에서 사용량을
-  가능한 범위에서(best effort) 파싱한다. Claude 대화형은 `.bench/claude_home/projects/*/<session>.jsonl`에서 파싱한다(비용 정보 없음).
+- **모델 slug(모델 식별 문자열)**: 2026-12-15 기준 이 ChatGPT 로그인에서 쓸 수 있는 slug는 `gpt-6-luna`, `gpt-5.6-luna`(목록에
+  보임), `gpt-5.6-terra`, `gpt-reserve`, `codex-auto-review`(숨김)이다(`codex debug models`). `gpt-6-luna`는 실제 실행으로 확인했다.
+  0.169 바이너리 안에는 `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-astra`라는 이름도 있지만, 각각 한 번씩 호출해 보니 모두
+  "The '<slug>' model is not supported when using Codex with a ChatGPT account"로 거부되었다(이 로그인에는 제공되지 않음).
+  러너는 목록에 없는 slug를 서버를 띄우기 전에 거절한다(`--allow-unknown-model`로 무시 가능). 지금 쓸 수 있는 목록은
+  `python -m arc.eval preflight`의 `available_models`로 볼 수 있다.
+- Codex는 비용 필드가 없어 `cost_usd`가 비고, 토큰과 벽시계 시간만 기록된다. 셸 도구는 끌 수 없어서(`capabilities=files+shell`)
+  셸 명령 수(`n_shell_commands`)를 세고 무결성 플래그로 감시한다. Claude와 같은 조건으로 비교하려면 Claude를
+  `--allow-bash`(벤치 스크립트에서는 `EXTRA="--allow-bash"`)로 돌린다.
+- 대화형(`--interactive`) Codex는 TUI 세션 기록(`rollout-*.jsonl`, 실행 후 run 폴더의 `codex_rollout.jsonl`로 옮김)에서
+  사용량을 가능한 범위에서(best effort) 파싱한다. Claude 대화형은 `.bench/claude_home/projects/*/<session>.jsonl`에서 파싱한다(비용 정보 없음).
 
 ## 프로파일 (profile)
 

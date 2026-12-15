@@ -7,3 +7,4 @@ Scene family notes (household objects on a table):
   possible, then check from a side or front view that the object is inside and has not bounced out.
 - "On" a flat object (plate, tray) means resting on it, roughly centred. An object that must end upright has to
   be carried upright and set down on its base; decide how to grasp it so that it can end that way.
+- Before finishing, the gripper must have let go: open it and lift away so every placed object rests on its own.

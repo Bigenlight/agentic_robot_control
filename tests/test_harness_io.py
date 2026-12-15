@@ -26,8 +26,8 @@ sys.path.insert(0, str(ROOT))
 import numpy as np  # noqa: E402
 from PIL import Image as PILImage  # noqa: E402
 
-from arc.harness.client import (TOOL_DOCS, SimClient, SimServerError, SimTimeout, SimUnreachable,  # noqa: E402
-                                call_index, save_images)
+from arc.harness.client import (PARAM_DOCS, TOOL_DOCS, UNREACHABLE_MSG, SimClient, SimServerError,  # noqa: E402
+                                SimTimeout, SimUnreachable, call_index, save_images)
 from arc.perception.overlay import annotate, png_bytes  # noqa: E402
 
 PY = sys.executable
@@ -177,8 +177,9 @@ def test_client(fake: FakeSim):
     try:
         down.call("observe")
         raise AssertionError("expected SimUnreachable")
-    except SimUnreachable as e:
-        assert "not reachable" in str(e) and "simulation running" in str(e)
+    except SimUnreachable as e:   # must not invite the agent to look for the simulator
+        assert str(e) == UNREACHABLE_MSG, str(e)
+        assert "simulat" not in str(e) and "http" not in str(e)
     # frame naming: index from data, from text header, or next free number
     with tempfile.TemporaryDirectory() as td:
         png = base64.b64encode(b"\x89PNG fake").decode()
@@ -255,7 +256,7 @@ def test_cli(fake: FakeSim):
         _cli(["fly"], td, fake.url, 2)
         assert len(fake.calls) == n_before
         p = _cli(["observe"], td, f"http://127.0.0.1:{_free_port()}", 3)
-        assert "not reachable" in p.stdout and "simulation running" in p.stdout
+        assert UNREACHABLE_MSG in p.stdout, p.stdout
         p = _cli(["--help"], td, fake.url, 0)
         assert all(t in p.stdout for t in TOOLS)
     print("CLI OK")
@@ -288,7 +289,12 @@ def test_mcp(fake: FakeSim):
             assert sorted(mt["required"]) == ["note", "x", "y", "z"], mt["required"]
             assert set(mt["properties"]) == {"x", "y", "z", "yaw", "gripper", "guarded", "note"}
             assert all(p.get("description") for p in mt["properties"].values())
-            assert sorted(tools["move_by"].input_schema["required"]) == ["dx", "dy", "dz", "note"]
+            mb = tools["move_by"].input_schema
+            assert mb["required"] == ["note"], mb["required"]                  # dx/dy/dz/dyaw default to 0
+            assert all(mb["properties"][k].get("default") == 0.0 for k in ("dx", "dy", "dz", "dyaw")), mb
+            for name, t in tools.items():                                       # note >= 3 chars everywhere
+                if "note" in t.input_schema.get("properties", {}):
+                    assert t.input_schema["properties"]["note"].get("minLength") == 3, (name, t.input_schema)
             assert tools["probe"].input_schema["properties"]["points"]["maxItems"] == 8
             assert sorted(tools["finish"].input_schema["required"]) == ["note", "status"]
 
@@ -334,6 +340,13 @@ def test_mcp(fake: FakeSim):
             assert fake.calls[-1] == ("gripper", {"command": "close", "note": "grasp the cube"})
             r = await session.call_tool("move_by", {"dx": 0, "dy": 0, "dz": 0.1, "note": "lift"})
             assert fake.calls[-1][1]["dyaw"] == 0.0 and len(r.content) == 3
+            r = await session.call_tool("move_by", {"dz": 0.05, "note": "lift only"})   # template example style
+            assert not r.is_error and fake.calls[-1] == ("move_by", {"dx": 0.0, "dy": 0.0, "dz": 0.05, "dyaw": 0.0,
+                                                                      "gripper": None, "guarded": None,
+                                                                      "note": "lift only"}), fake.calls[-1]
+            n = len(fake.calls)
+            r = await session.call_tool("go_home", {"note": "ok"})                  # 2 chars: refused locally
+            assert r.is_error and len(fake.calls) == n
             r = await session.call_tool("go_home", {"note": "clear view"})
             r = await session.call_tool("get_task_info", {})
             assert "Task:" in r.content[0].text
@@ -361,17 +374,35 @@ def test_mcp(fake: FakeSim):
     with tempfile.TemporaryDirectory() as td:
         r1, r2 = asyncio.run(_mcp_session(f"http://127.0.0.1:{_free_port()}", "frames", td, run_down))
     for r in (r1, r2):
-        assert r.is_error and "not reachable" in r.content[0].text and "simulation running" in r.content[0].text
+        assert r.is_error and r.content[0].text == UNREACHABLE_MSG, r.content[0].text
     print("MCP server OK (stdio client: list_tools, schemas, annotations, text+image content, frames, errors)")
+
+
+def test_docs():
+    """Agent-facing tool docs state the current semantics (PARTIAL, one motion per turn, gripper after a contact
+    stop, plane_z in any mode, translucent markers, no left/right tactile)."""
+    mt = TOOL_DOCS["move_to"]
+    assert "PARTIAL" in mt and "costs no action" in mt and "One motion per turn" in mt
+    assert "also after a guarded contact stop" in mt and "not after a PARTIAL move" in mt
+    assert "omitted components are 0" in TOOL_DOCS["move_by"]
+    assert "any mode" in TOOL_DOCS["probe"] and "translucent" in TOOL_DOCS["probe"]
+    assert "Plane mode only" not in PARAM_DOCS["plane_z"] and "any probe mode" in PARAM_DOCS["plane_z"]
+    assert "after all actions are used up" in TOOL_DOCS["finish"]
+    tmpl = (ROOT / "harness" / "template" / "AGENTS.md").read_text()
+    for needle in ("PARTIAL", "One motion per turn", "costs no action", "one finger touching", "go_home",
+                   "released and resting", "plane_z", "invisible to the depth probe"):
+        assert needle in tmpl, needle
+    assert "left/right" not in tmpl
+    print("docs OK")
 
 
 def main() -> int:
     fake = FakeSim()
     failed = 0
     try:
-        for t in (test_client, test_cli, test_mcp):
+        for t in (test_client, test_cli, test_mcp, test_docs):
             try:
-                t(fake)
+                t(fake) if t is not test_docs else t()
             except Exception:   # noqa: BLE001
                 failed += 1
                 import traceback
@@ -379,7 +410,7 @@ def main() -> int:
                 traceback.print_exc()
     finally:
         fake.close()
-    print(f"{3 - failed}/3 harness I/O tests passed")
+    print(f"{4 - failed}/4 harness I/O tests passed")
     return 1 if failed else 0
 
 

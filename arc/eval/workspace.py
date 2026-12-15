@@ -1,12 +1,15 @@
 """Agent workspace (outside the repo), MCP wiring and the initial prompt.
 
-Workspace layout (docs/CONTRACT.md section 8):  <root>/<run_id>/{AGENTS.md, CLAUDE.md, frames/, notes.md, .git/}
+Workspace layout (docs/CONTRACT.md section 8):  <root>/<opaque id>/{AGENTS.md, CLAUDE.md, frames/, notes.md, .git/}
+The directory name is a random id (`new_workspace_name`): the agent sees its cwd, so it must not reveal the task,
+model or run id. The id -> run mapping exists only in the run dir (result.json `workspace`, agent_cmd.json `cwd`).
 The workspace is `git init`-ed so Codex treats it as the project root (ancestor AGENTS.md files stay unread).
 """
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 from pathlib import Path
 
@@ -28,10 +31,16 @@ def _is_within(child: Path, parent: Path) -> bool:
         return False
 
 
-def create_workspace(run_id: str, root: Path | None = None, template_dir: Path | None = None) -> Path:
-    """Create a fresh, git-initialised agent workspace and copy the harness file in as AGENTS.md and CLAUDE.md."""
+def new_workspace_name() -> str:
+    """Opaque, random workspace directory name (16 hex chars)."""
+    return secrets.token_hex(8)
+
+
+def create_workspace(name: str | None = None, root: Path | None = None, template_dir: Path | None = None) -> Path:
+    """Create a fresh, git-initialised agent workspace and copy the harness file in as AGENTS.md and CLAUDE.md.
+    `name` defaults to a new opaque id."""
     root = Path(root or DEFAULT_WORKSPACES_ROOT).expanduser()
-    ws = root / run_id
+    ws = root / (name or new_workspace_name())
     if _is_within(ws, REPO_ROOT):
         raise ValueError(f"workspace {ws} must live OUTSIDE the repo {REPO_ROOT}")
     if ws.exists() and any(ws.iterdir()):

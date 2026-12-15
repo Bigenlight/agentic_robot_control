@@ -7,6 +7,10 @@ the physics steps of that tick and writes the arm + gripper actuator ctrl.
 Time scaling: every arm motion uses the minimum-jerk profile s(t) = 10t^3 - 15t^4 + 6t^5 (zero velocity
 and acceleration at both ends), so the arm visibly accelerates and decelerates smoothly in the viewer.
 Durations are computed from AVERAGE speeds (peak speed of the profile = 1.875 x average).
+
+Outcome statuses: "done" (plan finished, TCP within BLOCKED_POS_ERR_M of the planned final pose), "blocked"
+(plan finished but the TCP is further away, e.g. pressing on an object: the arm then holds its MEASURED
+configuration instead of pushing on), "contact" (guarded stop) and "aborted".
 """
 from __future__ import annotations
 
@@ -28,8 +32,23 @@ MIN_MOTION_TIME_S = 0.1       # shortest motion (avoids step commands to the PD 
 MAX_JOINT_JUMP = 0.25         # rad between consecutive per-tick targets; more = IK branch flip -> reject
 PATH_POS_TOL = 5e-3           # m, accepted IK error at intermediate waypoints
 PATH_ROT_TOL = 5e-2           # rad
-FINAL_POS_TOL = 2e-3          # m, accepted IK error at the final waypoint
+FINAL_POS_TOL = 2e-3          # m, accepted IK error at the final waypoint (else: rejected as unreachable)
 FINAL_ROT_TOL = 2e-2          # rad
+FINAL_SOLVE_POS_TOL = 2e-4    # m, IK convergence tolerance at the final waypoint (moves land within ~0.2 mm)
+FINAL_SOLVE_ROT_TOL = 2e-3    # rad
+POSTURE_RATE = 0.5            # rad/s, max joint speed spent on drifting back to the IK posture (redundant arms)
+WRIST_PIN_TOL = 1e-3          # rad: the last arm joint this close to a limit counts as "at its end stop"
+WRIST_SOFT_MARGIN = 0.35      # rad: symmetric-gripper choice avoids ending the wrist closer than this to a limit
+WRIST_MARGIN_PENALTY = 20.0   # joint-travel-equivalent cost per rad of missing wrist margin
+BLOCKED_POS_ERR_M = 5e-3      # TCP error at the end of a plan above which the outcome is "blocked"
+BLOCKED_ROT_ERR_RAD = 0.05    # same for the TCP orientation error
+STALL_JOINT_SPEED = 0.05      # rad/s: an arm with a larger joint speed is still converging, not blocked
+MAX_EXTRA_SETTLE_S = 0.5      # extra settle time granted to a still-converging arm before "blocked"
+BLOCKED_RELAX_S = 0.2         # "blocked": the hold follows the measured configuration this long (contact unloads)
+FORCE_LIMIT_MARGIN = 0.9      # a chattering held joint gets its ctrl clipped so the servo force at the
+                              # measured state stays within 90% of the forcerange (breaks the chatter)
+CHATTER_MIN_SPEED = 0.02      # rad/s: chatter = saturated servo, measured speed above this, but the joint
+CHATTER_MOVE_RATIO = 0.3      # moved less than this fraction of speed * control_dt during the last tick
 GRIPPER_RAMP_FRACTION = 0.5   # fraction of the gripper duration used for the ctrl ramp (rest = settle)
 GRIPPER_SETTLE_VEL = 0.02     # finger joint speed (rad/s or m/s) under which the gripper counts as settled
 GRIPPER_SETTLE_TICKS = 3      # consecutive slow ticks (after the ramp) that end a gripper plan early
@@ -49,6 +68,9 @@ class MotionPlan:
     settle_ticks: hold the last target this many ticks before the plan reports "done".
     tcp_dir_base: unit direction of the TCP translation (base frame) for Cartesian plans, else None. Used
         by guarded stops to ignore contacts the motion is moving away from.
+    q_start: (n_arm,) arm configuration the plan starts from (the measured one at planning time). The
+        velocity feed-forward of the first tick is (arm_q[0] - q_start) / control_dt; None = use the
+        configuration measured when the plan starts executing.
     """
     arm_q: np.ndarray
     gripper_ctrl: np.ndarray | None
@@ -56,6 +78,7 @@ class MotionPlan:
     kind: str = "move"
     settle_ticks: int = 0
     tcp_dir_base: np.ndarray | None = None
+    q_start: np.ndarray | None = None
 
     @property
     def n_ticks(self) -> int:
@@ -64,10 +87,13 @@ class MotionPlan:
 
 @dataclass
 class MotionOutcome:
-    status: str                  # "done" | "contact" | "aborted"
+    status: str                  # "done" | "blocked" | "contact" | "aborted"
     ticks: int                   # control ticks consumed (incl. settle)
     sim_time_s: float            # simulated time from plan start to completion
-    contact: dict | None = None  # guarded stops: first entry of contacts.new_unexpected_contacts(...)
+    contact: dict | None = None  # guarded stops: first entry of contacts.new_unexpected_contacts(...);
+                                 # "blocked": first new gripper contact since plan start, if any
+    tcp_err_m: float | None = None    # arm plans: |measured TCP - TCP of the plan's last target| at the end
+    tcp_rot_err: float | None = None  # same for the orientation [rad]
 
 
 class MotionHandle:
@@ -158,14 +184,21 @@ def plan_cartesian(
     max(distance / speed_mps, angle / max_angular_speed), at least 0.1 s, capped at ``max_duration_s``
     (a long move then simply runs faster). IK is solved per control tick, warm-started from the previous
     tick's solution. Rejected if the goal is unreachable, if any waypoint's IK error is too large, or if
-    consecutive joint targets jump by more than 0.25 rad (IK branch flip).
+    consecutive joint targets jump by more than 0.25 rad (IK branch flip). The final waypoint is solved to
+    0.2 mm / 2 mrad. Redundant arms (Panda) drift back towards the IK posture by at most POSTURE_RATE along
+    the path (nullspace motion, the TCP path is unchanged), so repeated pick cycles stay near home.
+    Wrist end stop: a path on which the last arm joint (flange rotation) would sit at its limit is rejected
+    with a "wrist rotation limit" reason (a redundant arm could otherwise keep turning the hand through a
+    large elbow/shoulder twist, which leaves the arm in odd postures); the same grasp is usually available
+    with yaw +- pi.
 
     Args:
         guarded: copied into the plan (stop on first new gripper contact).
         max_angular_speed: average TCP rotation speed [rad/s] used for the duration.
         symmetric_gripper: also consider the target rotated by pi about the approach axis (identical grasp
-            for a parallel gripper) and keep the feasible plan with the shorter joint-space path. Avoids
-            wrist joint limits (Panda joint7) after many same-direction yaw rotations.
+            for a parallel gripper) and keep the feasible plan with the shorter joint-space path, unless that
+            one leaves the wrist (last joint) within WRIST_SOFT_MARGIN of a limit and the other does not.
+            Avoids wrist joint limits (Panda joint7) after many same-direction yaw rotations.
 
     Returns:
         (plan, "ok...") or (None, reason) where reason is one LLM-readable sentence. The robot must not move
@@ -201,15 +234,17 @@ def plan_cartesian(
             first_reason = first_reason or reason
             continue
         travel = float(np.sum(np.abs(np.diff(np.vstack((q_start, arm_q)), axis=0))))
-        if best is None or travel < best[1]:
-            best = (arm_q, travel)
+        margin = float(min(arm_q[-1, -1] - ik.lower[-1], ik.upper[-1] - arm_q[-1, -1]))
+        cost = travel + WRIST_MARGIN_PENALTY * max(0.0, WRIST_SOFT_MARGIN - margin)
+        if best is None or cost < best[1]:
+            best = (arm_q, cost)
             flipped = k == 1
     if best is None:
         return None, first_reason
     dist = float(np.linalg.norm(p1 - p0))
     plan = MotionPlan(arm_q=best[0], gripper_ctrl=None, guarded=guarded, kind="move",
                       settle_ticks=int(settle_ticks),
-                      tcp_dir_base=(p1 - p0) / dist if dist > 1e-3 else None)
+                      tcp_dir_base=(p1 - p0) / dist if dist > 1e-3 else None, q_start=q_start.copy())
     if flipped:
         return plan, ("ok (used the equivalent gripper orientation rotated by pi about the approach axis; "
                       "same grasp for a parallel gripper)")
@@ -233,6 +268,8 @@ def _track_line(
     # 1) is the goal reachable at all? (warm start + restarts)
     goal = ik.solve(q_start, p1, quat1, pos_tol=1e-3, rot_tol=1e-2, max_iters=300, restarts=3)
     if goal.pos_err > FINAL_POS_TOL or goal.rot_err > FINAL_ROT_TOL:
+        if _wrist_pinned(ik, goal.q):
+            return None, WRIST_LIMIT_REASON.format(pct=100)
         return None, (
             "Rejected: the target is outside the robot's reachable workspace for this gripper orientation "
             f"(closest reachable pose is {goal.pos_err:.3f} m / {goal.rot_err:.2f} rad away). "
@@ -250,20 +287,25 @@ def _track_line(
     s = min_jerk(np.arange(1, n + 1) / n)
     arm_q = np.zeros((n, ik.n))
     q_prev = q_start
+    posture_step = POSTURE_RATE * control_dt
     for k in range(n):
         p_k = p0 + s[k] * (p1 - p0)
         quat_k = quat_slerp(quat0, quat1, float(s[k]))
         last = k == n - 1
         res = ik.solve(
             q_prev, p_k, quat_k,
-            pos_tol=1e-3 if last else 5e-4,
-            rot_tol=1e-2 if last else 5e-3,
+            pos_tol=FINAL_SOLVE_POS_TOL if last else 5e-4,
+            rot_tol=FINAL_SOLVE_ROT_TOL if last else 5e-3,
             max_iters=300 if last else 60,
             restarts=0,
+            posture_budget=posture_step,
         )
         tol_p, tol_r = (FINAL_POS_TOL, FINAL_ROT_TOL) if last else (PATH_POS_TOL, PATH_ROT_TOL)
         pct = round(100 * (k + 1) / n)
-        if res.pos_err > tol_p or res.rot_err > tol_r:
+        failed = res.pos_err > tol_p or res.rot_err > tol_r
+        if _wrist_pinned(ik, res.q) and (failed or ik.n > 6):
+            return None, WRIST_LIMIT_REASON.format(pct=pct)
+        if failed:
             return None, (
                 f"Rejected: the straight-line path to the target is not followable ({pct}% along the path the "
                 f"arm would hit a joint limit or singularity; IK error {res.pos_err:.3f} m / "
@@ -280,6 +322,17 @@ def _track_line(
         arm_q[k] = res.q
         q_prev = res.q
     return arm_q, ""
+
+
+WRIST_LIMIT_REASON = (
+    "Rejected: this rotation would turn the wrist to its rotation limit ({pct}% along the move). The robot did "
+    "not move. A parallel gripper gives the same grasp with yaw + pi or yaw - pi: rotate the other way.")
+
+
+def _wrist_pinned(ik: IKSolver, q: np.ndarray) -> bool:
+    """True if the last arm joint (flange rotation) sits at one of its limits."""
+    lo, hi = ik.lower[-1], ik.upper[-1]
+    return bool((np.isfinite(lo) and q[-1] <= lo + WRIST_PIN_TOL) or (np.isfinite(hi) and q[-1] >= hi - WRIST_PIN_TOL))
 
 
 def plan_joint(
@@ -299,7 +352,7 @@ def plan_joint(
     s = min_jerk(np.arange(1, n + 1) / n)[:, None]
     arm_q = q0[None, :] + s * (q1 - q0)[None, :]
     return MotionPlan(arm_q=arm_q, gripper_ctrl=None, guarded=False, kind=kind,
-                      settle_ticks=int(settle_ticks))
+                      settle_ticks=int(settle_ticks), q_start=q0.copy())
 
 
 def plan_gripper(
@@ -344,6 +397,10 @@ class _Active:
     t_start: float = 0.0
     baseline: set = field(default_factory=set)
     slow_ticks: int = 0
+    q_meas_start: np.ndarray | None = None   # measured arm configuration when the plan started
+    extra_settle: int = 0                    # settle ticks added because the arm was still converging
+    relax_left: int = -1                     # >= 0 while relaxing after a blocked move (hold follows measured)
+    blocked_contact: dict | None = None      # new gripper contact seen when the move was found blocked
 
 
 class MotionExecutor:
@@ -357,26 +414,58 @@ class MotionExecutor:
       * gravity compensation: the ctrl gets an offset ``qfrc_bias / kp`` so the arm settles exactly on the
         target despite gravity (real Franka / UR controllers compensate gravity internally too);
       * velocity feed-forward: an offset ``kd * v_target / kp`` so the damping term tracks the planned
-        joint velocity instead of braking against it (removes the ~kd/kp = 0.1 s tracking lag).
+        joint velocity instead of braking against it (removes the ~kd/kp = 0.1 s tracking lag). The planned
+        velocity of a plan's first tick is taken from the plan's own start configuration (``q_start``),
+        never from a target held before the plan.
     The written ctrl is therefore not exactly the joint angle; ``targets()`` returns the pure joint targets.
+
+    Servo chatter breaker (``force_limit_margin``, default 0.9). Root cause of the Panda settle/idle drift:
+    MuJoCo's implicit integrators drop the velocity derivative of an actuator whose force is clamped by
+    forcerange, so a clamped stiff servo (Panda joints 5-7: kd = 200 N m s/rad vs forcerange 12 N m,
+    armature 0.1, i.e. kd*dt/I ~ 4 > 2) is integrated with explicit damping and can fall into a
+    +-forcerange bang-bang limit cycle at the 500 Hz step rate that never decays (joint7: speed +-0.11 rad/s
+    forever at a constant 4 mrad offset; the joint1/joint3 self-motion likewise at +-87 N m after fast wrist
+    rotations, leaving a 0.04 rad / 2 mm TCP offset for ~0.3 s). A held joint (target not moving) is
+    detected as chattering when its servo force is at the clamp and its measured speed exceeds
+    CHATTER_MIN_SPEED while it moved less than CHATTER_MOVE_RATIO * speed * control_dt over the last tick;
+    its ctrl is then clipped so the servo force at the MEASURED (q, qdot) lies within margin x forcerange,
+    which keeps the implicit damping active and breaks the cycle within one tick. Only chattering joints
+    are clipped: with one ctrl per 20 ms tick an unclamped servo can change its speed by only forcerange/kd
+    per tick (0.06 rad/s for Panda joint7), far too slow for tracking or for braking after a guarded stop.
+
+    Blocked moves: when an arm plan ends (after its settle ticks) with the TCP further than
+    ``blocked_pos_err_m`` (or ``blocked_rot_err_rad``) from the TCP pose of the plan's last target, the
+    executor keeps settling while the arm still converges (joint speed > STALL_JOINT_SPEED, at most
+    MAX_EXTRA_SETTLE_S more); if the error remains, the hold target follows the MEASURED configuration for
+    BLOCKED_RELAX_S (the servos stop pushing and the contact unloads), then stays there and the outcome is
+    "blocked": the arm no longer presses on towards the unreachable target while the agent thinks.
+    ``MotionOutcome.tcp_err_m`` / ``tcp_rot_err`` report the final error of every arm plan.
     """
 
     def __init__(self, model: mujoco.MjModel, robot: RobotSpec, control_dt: float, *,
-                 gravity_compensation: bool = True, velocity_feedforward: bool = True) -> None:
+                 gravity_compensation: bool = True, velocity_feedforward: bool = True,
+                 force_limit_margin: float | None = FORCE_LIMIT_MARGIN,
+                 blocked_pos_err_m: float = BLOCKED_POS_ERR_M,
+                 blocked_rot_err_rad: float = BLOCKED_ROT_ERR_RAD) -> None:
         self.model = model
         self.robot = robot
         self.control_dt = float(control_dt)
         self.gravity_compensation = bool(gravity_compensation)
         self.velocity_feedforward = bool(velocity_feedforward)
+        self.force_limit_margin = None if not force_limit_margin else float(force_limit_margin)
+        self.blocked_pos_err_m = float(blocked_pos_err_m)
+        self.blocked_rot_err_rad = float(blocked_rot_err_rad)
         ids = robot.ids(model)
         self._qadr = np.asarray(ids["arm_qpos_adr"], dtype=int)
         self._dadr = np.asarray(ids["arm_dof_adr"], dtype=int)
         self._act = np.asarray(ids["arm_actuator_ids"], dtype=int)
         self._gact = int(ids["gripper_actuator_id"])
+        self._site = int(ids["tcp_site_id"])
         self._finger_dof = np.asarray(
             [int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)])
              for n in robot.finger_joints], dtype=int)
         self.n = len(self._qadr)
+        self._scratch = mujoco.MjData(model)     # FK only (blocked check at plan end)
 
         # actuator model for feed-forward: force = g*ctrl + b0 + b1*length + b2*velocity, length = gear*q
         self._gain = model.actuator_gainprm[self._act, 0].copy()
@@ -392,6 +481,10 @@ class MotionExecutor:
         lim = model.actuator_ctrllimited[self._act].astype(bool)
         self._clo = np.where(lim, model.actuator_ctrlrange[self._act, 0], -np.inf)
         self._chi = np.where(lim, model.actuator_ctrlrange[self._act, 1], np.inf)
+        flim = model.actuator_forcelimited[self._act].astype(bool) & self._ff_ok
+        self._flim = flim
+        self._flo = np.where(flim, model.actuator_forcerange[self._act, 0], -np.inf)
+        self._fhi = np.where(flim, model.actuator_forcerange[self._act, 1], np.inf)
 
         self._lock = threading.RLock()
         self._queue: deque[tuple[MotionPlan, MotionHandle]] = deque()
@@ -400,6 +493,8 @@ class MotionExecutor:
         self._hold_v = np.zeros(self.n)          # planned joint velocity of the current target
         self._hold_grip: float | None = None
         self._hold_measured_next = False
+        self._prev_q: np.ndarray | None = None   # measured arm q at the previous tick (chatter detection)
+        self.n_chatter_ticks = 0                 # diagnostics: ticks on which the chatter breaker acted
 
     # ---------------------------------------------------------------- public API
     def hold_current(self, data: mujoco.MjData) -> None:
@@ -429,6 +524,8 @@ class MotionExecutor:
             raise ValueError(f"plan.arm_q must have shape (N, {self.n}) or (N, 0), got {plan.arm_q.shape}")
         if plan.gripper_ctrl is not None and len(plan.gripper_ctrl) != plan.n_ticks:
             raise ValueError("plan.gripper_ctrl must have one entry per tick")
+        if plan.q_start is not None and np.shape(plan.q_start) != (self.n,):
+            raise ValueError(f"plan.q_start must have shape ({self.n},), got {np.shape(plan.q_start)}")
         handle = MotionHandle(plan)
         with self._lock:
             self._queue.append((plan, handle))
@@ -469,16 +566,41 @@ class MotionExecutor:
         if not self._queue:
             return
         plan, handle = self._queue.popleft()
-        a = _Active(plan=plan, handle=handle, settle_left=int(plan.settle_ticks), t_start=float(data.time))
-        if plan.guarded:
+        a = _Active(plan=plan, handle=handle, settle_left=int(plan.settle_ticks), t_start=float(data.time),
+                    q_meas_start=data.qpos[self._qadr].copy())
+        if plan.arm_q.shape[1] == self.n:
+            # contacts at plan start: guarded stops, and the contact reported with a "blocked" outcome
             a.baseline = contacts.contact_baseline(self.model, data, self.robot)
         self._active = a
+
+    def _tcp_errors(self, data: mujoco.MjData, q_target: np.ndarray) -> tuple[float, float]:
+        """(pos, rot) error between the measured TCP and the TCP at arm configuration q_target."""
+        m, s = self.model, self._scratch
+        s.qpos[:] = data.qpos
+        mujoco.mj_kinematics(m, s)
+        p_meas = s.site_xpos[self._site].copy()
+        R_meas = s.site_xmat[self._site].reshape(3, 3).copy()
+        s.qpos[self._qadr] = q_target
+        mujoco.mj_kinematics(m, s)
+        p_tgt = s.site_xpos[self._site]
+        R_tgt = s.site_xmat[self._site].reshape(3, 3)
+        cos = (float(np.trace(R_tgt @ R_meas.T)) - 1.0) / 2.0
+        return float(np.linalg.norm(p_meas - p_tgt)), float(math.acos(min(1.0, max(-1.0, cos))))
 
     def _finish(self, data: mujoco.MjData, status: str, contact: dict | None = None) -> None:
         a = self._active
         assert a is not None
         self._active = None
-        a.handle._complete(MotionOutcome(status, a.ticks, float(data.time) - a.t_start, contact))
+        pos_err = rot_err = None
+        plan = a.plan
+        if plan.arm_q.shape[1] == self.n and plan.n_ticks > 0:
+            pos_err, rot_err = self._tcp_errors(data, plan.arm_q[-1])
+        if status == "blocked":
+            self._hold_q = data.qpos[self._qadr].copy()    # hold where the arm actually is
+            self._hold_v = np.zeros(self.n)
+            contact = a.blocked_contact
+        a.handle._complete(MotionOutcome(status, a.ticks, float(data.time) - a.t_start, contact,
+                                         tcp_err_m=pos_err, tcp_rot_err=rot_err))
 
     def _advance(self, data: mujoco.MjData) -> None:
         a = self._active
@@ -502,8 +624,13 @@ class MotionExecutor:
         if a.idx < plan.n_ticks:
             if plan.arm_q.shape[1] == self.n:
                 q_next = plan.arm_q[a.idx].copy()
-                assert self._hold_q is not None
-                self._hold_v = (q_next - self._hold_q) / self.control_dt
+                if a.idx > 0:
+                    q_prev = plan.arm_q[a.idx - 1]
+                elif plan.q_start is not None:
+                    q_prev = np.asarray(plan.q_start, dtype=float)
+                else:
+                    q_prev = a.q_meas_start
+                self._hold_v = (q_next - q_prev) / self.control_dt
                 self._hold_q = q_next
             if plan.gripper_ctrl is not None:
                 self._hold_grip = float(plan.gripper_ctrl[a.idx])
@@ -517,6 +644,33 @@ class MotionExecutor:
             a.settle_left -= 1
             a.ticks += 1
             return
+        if a.relax_left >= 0:
+            # blocked: let the arm yield to the contact (target = measured), then report
+            self._hold_q = data.qpos[self._qadr].copy()
+            if a.relax_left > 0:
+                a.relax_left -= 1
+                a.ticks += 1
+                return
+            self._finish(data, "blocked")
+            self._start_next(data)
+            if self._active is not None:
+                self._advance(data)
+            return
+        if plan.arm_q.shape[1] == self.n and plan.n_ticks > 0:
+            pos_err, rot_err = self._tcp_errors(data, plan.arm_q[-1])
+            if pos_err > self.blocked_pos_err_m or rot_err > self.blocked_rot_err_rad:
+                moving = float(np.max(np.abs(data.qvel[self._dadr]))) > STALL_JOINT_SPEED
+                if moving and a.extra_settle < round(MAX_EXTRA_SETTLE_S / self.control_dt):
+                    a.extra_settle += 1        # still converging: settle one more tick
+                    a.ticks += 1
+                    return
+                # blocked: remember what is touched now (vs plan start), then relax
+                new = contacts.new_unexpected_contacts(self.model, data, self.robot, a.baseline)
+                a.blocked_contact = new[0] if new else None
+                a.relax_left = max(0, round(BLOCKED_RELAX_S / self.control_dt) - 1)
+                self._hold_q = data.qpos[self._qadr].copy()
+                a.ticks += 1
+                return
         self._finish(data, "done")
         self._start_next(data)
         if self._active is not None:
@@ -548,6 +702,25 @@ class MotionExecutor:
             num = tau / self._gear - self._b0 - self._b1 * self._gear * q_t - self._b2 * self._gear * v_t
             ff = num / np.where(self._ff_ok, self._gain, 1.0)
             ctrl = np.where(self._ff_ok, ff, ctrl)
+        q = data.qpos[self._qadr].copy()
+        prev, self._prev_q = self._prev_q, q
+        if self.force_limit_margin is not None and prev is not None and np.any(self._flim):
+            v = data.qvel[self._dadr]
+            f = data.actuator_force[self._act]
+            clamped = (f >= self._fhi - 1e-6 * np.abs(self._fhi)) | (f <= self._flo + 1e-6 * np.abs(self._flo))
+            speed = np.abs(v)
+            chatter = (self._flim & clamped & (self._hold_v == 0.0) & (speed > CHATTER_MIN_SPEED)
+                       & (np.abs(q - prev) < CHATTER_MOVE_RATIO * speed * self.control_dt))
+            if np.any(chatter):
+                # keep the servo force at the MEASURED state inside margin * forcerange (class docstring)
+                self.n_chatter_ticks += 1
+                bias = self._b0 + self._b1 * self._gear * q + self._b2 * self._gear * v
+                g = np.where(chatter, self._gain, 1.0)
+                with np.errstate(invalid="ignore"):
+                    c1 = (self.force_limit_margin * self._flo - bias) / g
+                    c2 = (self.force_limit_margin * self._fhi - bias) / g
+                lo, hi = np.minimum(c1, c2), np.maximum(c1, c2)
+                ctrl = np.where(chatter, np.clip(ctrl, lo, hi), ctrl)
         data.ctrl[self._act] = np.clip(ctrl, self._clo, self._chi)
         if self._hold_grip is not None:
             data.ctrl[self._gact] = self._hold_grip

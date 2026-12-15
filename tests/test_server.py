@@ -2,7 +2,9 @@
 
 Each test starts `python -m arc.server ... --no-viewer --no-realtime --port 0` in a subprocess and drives it
 over HTTP. The scripted "solver" is privileged (it reads object positions from /admin/status) but moves the
-robot ONLY through the agent tools. Unit tests of pure helpers run in-process (no MuJoCo import).
+robot ONLY through the agent tools. Like a real agent it "thinks" a little between motions (the default
+profile refuses a motion sent < 0.4 s after the previous action reply). Unit tests of pure helpers and the
+wrist-friendly yaw test run in-process.
 """
 from __future__ import annotations
 
@@ -25,22 +27,32 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
+os.environ.setdefault("MUJOCO_GL", "egl")   # the in-process tests import mujoco
 
 RESULTS: dict[str, object] = {}   # numbers printed at the end (latency, probe error, ...)
 STEP_M = 0.14                     # scripted solver step (< default max_translation_m 0.15)
+THINK_S = 0.45                    # pause between motions (> default action.min_think_s 0.4)
+LIMITED = {"move_to", "move_by", "gripper", "go_home", "finish"}   # one_motion_per_turn applies to these
 
 
 # =============================================================================================== helpers
 class Server:
     """Headless server subprocess on a free port; use as a context manager."""
 
-    def __init__(self, task: str, *, seed: int = 0, profile: str = "default", timeout_s: float = 90.0):
+    def __init__(self, task: str, *, seed: int = 0, profile: str = "default", timeout_s: float = 90.0,
+                 admin_token_env: str | None = None):
         self.run_dir = Path(tempfile.mkdtemp(prefix="arc_test_server_"))
         self.stderr_path = self.run_dir.parent / (self.run_dir.name + ".stderr")
         cmd = [sys.executable, "-m", "arc.server", "--task", task, "--seed", str(seed), "--profile", profile,
                "--port", "0", "--run-dir", str(self.run_dir), "--no-viewer", "--no-realtime"]
         self._stderr = open(self.stderr_path, "w")
-        self.proc = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=self._stderr, text=True)
+        env = dict(os.environ)
+        env.pop("ARC_ADMIN_TOKEN", None)
+        if admin_token_env:
+            env["ARC_ADMIN_TOKEN"] = admin_token_env
+        self._last_limited = 0.0
+        self.proc = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=self._stderr, text=True,
+                                     env=env)
         t0 = time.time()
         line = ""
         while time.time() - t0 < timeout_s:
@@ -56,7 +68,10 @@ class Server:
         self.startup_s = time.time() - t0
         self.url = line.split()[4]
         assert line.strip().endswith(f"task={task}"), line
-        self.token = (self.run_dir / "admin_token").read_text().strip()
+        if admin_token_env:
+            self.token = admin_token_env
+        else:
+            self.token = (self.run_dir / "admin_token").read_text().strip()
 
     def _req(self, method: str, path: str, body=None, headers=None) -> tuple[int, dict]:
         data = None if body is None else json.dumps(body).encode()
@@ -67,11 +82,23 @@ class Server:
         except urllib.error.HTTPError as e:
             return e.code, json.load(e)
 
-    def call(self, tool: str, **args) -> dict:
+    def call(self, tool: str, _think: bool = True, **args) -> dict:
+        """One agent tool call. Motions/finish first wait THINK_S after the previous motion/finish reply (like
+        an agent looking at the result); `_think=False` sends immediately (batched)."""
+        if _think and tool in LIMITED:
+            wait = self._last_limited + THINK_S - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
         status, resp = self._req("POST", f"/tool/{tool}", args)
+        if tool in LIMITED:
+            self._last_limited = time.monotonic()
         assert status == 200, (status, resp)
         assert set(resp) == {"ok", "text", "images", "data"}, resp.keys()
         return resp
+
+    def judge_rows(self) -> list[dict]:
+        p = self.run_dir / "judge_trace.jsonl"
+        return [json.loads(ln) for ln in p.read_text().splitlines()] if p.is_file() else []
 
     def admin(self, method: str, path: str, body=None) -> dict:
         status, resp = self._req(method, path, body, {"X-ARC-Admin": self.token})
@@ -151,6 +178,9 @@ def test_profile_merge():
     s = load_profile("strict")
     assert d.name == "default" and s.name == "strict"
     assert s.action.max_translation_m == 0.05 and s.action.max_rotation_rad == 0.35
+    assert d.action.too_far == "clamp" and s.action.too_far == "reject"
+    assert d.action.one_motion_per_turn is True and d.action.min_think_s == 0.4
+    assert d.action.settle_max_s == 1.0 and d.action.settle_joint_speed == 0.02
     assert s.perception.probe == "plane"
     assert s.action.tcp_speed_mps == d.action.tcp_speed_mps          # inherited
     assert d.perception.grid == 80
@@ -196,6 +226,27 @@ def test_parse_args_and_yaw():
         for cur in (-2.5, 0.0, 0.7, 3.0):
             y = normalize_yaw(req, cur)
             assert abs(y - cur) <= math.pi / 2 + 1e-9 and abs(math.sin(y - req)) < 1e-9
+    # equivalents reachable within the rotation limit, closest first
+    from arc.server.tools import ToolService, _fmt_dist, yaw_candidates
+    assert yaw_candidates(0.3, 0.0, 1.6) == [0.3]
+    c = yaw_candidates(1.56, 0.0, 1.6)                       # ~pi/2 away: both directions are allowed
+    assert len(c) == 2 and abs(c[0] - 1.56) < 1e-9 and abs(c[1] - (1.56 - math.pi)) < 1e-9, c
+    assert yaw_candidates(1.2, 0.0, 0.35) == [] and len(yaw_candidates(math.pi / 2, 0.0, 1.6)) == 2
+    assert _fmt_dist(0.1503, 0.15) == "0.1503" and _fmt_dist(0.198, 0.15) == "0.198"
+    # tactile / contact words never say left or right (finger sides differ between robots)
+    tt = ToolService._tactile_text
+    assert tt({"left_finger": True, "right_finger": False, "palm": False, "holding": False}) == "one finger touching"
+    assert tt({"left_finger": False, "right_finger": True, "palm": True}) == "one finger touching, palm touching"
+    assert tt({"left_finger": True, "right_finger": True, "holding": True}) == \
+        "both fingers touching, something is held between the fingers"
+    assert tt({"fingers_touching": 2}) == "both fingers touching" and tt({}) == "no contact" and tt(None) == "off"
+    assert ToolService._tactile_data({"left_finger": True, "right_finger": True, "palm": False, "holding": True}) == \
+        {"fingers_touching": 2, "palm": False, "holding": True}
+    cw = ToolService._contact_words
+    for body, want in [("panda/left_finger", "a finger"), ("ur5e/robotiq/right_pad", "a finger"),
+                       ("panda/hand", "the palm"), ("held_object", "the held object")]:
+        txt = cw({"body": body, "other": "table"})
+        assert txt == f"{want} touched the table" and "left" not in txt and "right" not in txt, txt
 
 
 # =============================================================================================== server tests
@@ -216,6 +267,9 @@ def test_tabletop_pick_place_finish_trace():
 
         info = srv.call("get_task_info")
         assert info["ok"] and "TASK" in info["text"] and "apple" in info["text"].lower()
+        assert "\nDone looks like: " in info["text"] and "PARTIAL" in info["text"]
+        assert "One motion per turn" in info["text"] and "costs no action" in info["text"]
+        assert "Allowed TCP targets: x [0.250, 0.680]" in info["text"], info["text"]
         assert info["images"] == []
         cams = info["data"]["cameras"]
         assert {"front", "top", "wrist"} <= set(cams) and cams["wrist"]["moving"] and not cams["top"]["moving"]
@@ -252,13 +306,13 @@ def test_tabletop_pick_place_finish_trace():
         # ---- rejections: robot must not move, nothing counts as an action
         n_rej = 0
         for args, expect in [
-            (dict(x=0.95, y=0.0, z=0.2), "outside the workspace bounds"),
-            (dict(x=home[0] + 0.25, y=home[1], z=home[2]), "limit is 0.150 m per call"),
+            (dict(x=0.95, y=0.0, z=0.2), "outside the workspace bounds x [0.250, 0.680], y [-0.320, 0.320]"),
             (dict(x="far", y=0.0, z=0.2), "must be a number"),
             (dict(x=0.4, y=0.0), "`z` is required"),
         ]:
             r = srv.call("move_to", note="testing a rejection", **args)
             assert not r["ok"] and expect in r["text"] and "The robot did not move." in r["text"], r["text"]
+            assert "No action was used." in r["text"]
             assert np.allclose(tcp_of(r), home, atol=2e-3)
             n_rej += 1
         r = srv.call("move_by", dx=0.01)                                       # note missing
@@ -277,6 +331,27 @@ def test_tabletop_pick_place_finish_trace():
         r = srv.call("no_such_tool")
         assert not r["ok"] and "Unknown tool" in r["text"]
         assert srv.call("observe", cameras=["top"])["data"]["budget"]["actions_left"] == 200
+
+        # ---- too far (profile too_far: clamp): PARTIAL move of exactly max_translation_m, gripper not run
+        far = home + [0.25, 0.0, -0.08]
+        r = srv.call("move_to", x=far[0], y=far[1], z=far[2], gripper="close", note="too far: clamped")
+        d0 = float(np.linalg.norm(far - home))
+        assert r["ok"] and f"PARTIAL: the target is {d0:.3f} m away; moved 0.150 m toward it" in r["text"], r["text"]
+        assert "call move_to again with the same target" in r["text"]
+        assert "The gripper command (close) was not run" in r["text"] and "gripper: open" in r["text"]
+        o = r["data"]["outcome"]
+        assert o["partial"] and abs(o["remaining_m"] - (d0 - 0.15)) < 0.005 and o["requested_target"]
+        assert abs(float(np.linalg.norm(tcp_of(r) - home)) - 0.15) < 0.003
+        assert np.linalg.norm(np.cross(tcp_of(r) - home, far - home)) < 0.003     # along the straight line
+        r = srv.call("move_to", x=far[0], y=far[1], z=far[2], note="same target again")
+        assert r["ok"] and "OK: reached target" in r["text"], r["text"]
+        r = srv.call("move_by", dy=0.2, note="relative move too far: clamped")
+        assert r["ok"] and "PARTIAL: the target is 0.200 m away" in r["text"], r["text"]
+        assert "to continue call move_by(dx=0.000, dy=0.050, dz=0.000)" in r["text"], r["text"]
+        r = srv.call("move_by", dx=0.0, dy=0.05, note="the remaining part")
+        assert r["ok"] and "OK: reached target" in r["text"], r["text"]
+        assert r["data"]["outcome"]["settled"] is True
+        goto(srv, home, note="back home")
 
         # ---- finish too early: judge says no, attempts decrease, episode continues
         r = srv.call("finish", status="success", note="claiming too early")
@@ -301,7 +376,8 @@ def test_tabletop_pick_place_finish_trace():
         assert r["ok"] and "OK: reached target" in r["text"], r["text"]
         r = srv.call("gripper", command="close", note="grasp the apple")
         assert r["ok"] and r["data"]["tactile"]["holding"], r["text"]
-        assert "something is held between the fingers" in r["text"]
+        assert set(r["data"]["tactile"]) == {"fingers_touching", "palm", "holding"}
+        assert "both fingers touching, something is held between the fingers" in r["text"], r["text"]
         assert 0.02 < r["data"]["gripper"]["opening_m"] < 0.075
         assert [im["label"] for im in r["images"]] == ["front", "top", "wrist"]
         r = srv.call("move_by", dz=0.12, note="lift test: is the apple coming with me?")
@@ -312,8 +388,17 @@ def test_tabletop_pick_place_finish_trace():
         assert r["ok"] and "Then gripper open" in r["text"], r["text"]
         r = srv.call("move_by", dz=0.08, note="retreat")
         assert r["ok"]
+        # ---- nothing judge-derived on disk while the episode runs (the apple is already in the bowl)
+        time.sleep(0.5)
+        assert srv.admin("GET", "/admin/status")["episode"]["first_judge_success_s"] is not None   # in memory
+        ep_mid = srv.episode()
+        assert ep_mid["first_judge_success_s"] is None and ep_mid["judge_final"] is None and not ep_mid["success"]
+        assert not (srv.run_dir / "judge_trace.jsonl").exists()
+        trace_txt = (srv.run_dir / "trace.jsonl").read_text()
+        assert all("judge" not in row and "judge" not in row.get("privileged", {}) for row in srv.trace())
+        assert '"progress"' not in trace_txt and '"at_goal"' not in trace_txt
         r = srv.call("finish", status="success", note="the apple is in the bowl")
-        assert r["ok"] and r["text"] == "Judge: SUCCESS. Episode over.", (r["text"], srv.admin("GET", "/admin/status"))
+        assert r["ok"] and r["text"] == "Judge: SUCCESS. Episode over. Stop now.", (r["text"], srv.admin("GET", "/admin/status"))
         RESULTS["pick-place apple_in_bowl (scripted, tools only)"] = "SUCCESS"
 
         # ---- after the end every tool says stop
@@ -325,7 +410,8 @@ def test_tabletop_pick_place_finish_trace():
         rows = srv.trace()
         assert [row["i"] for row in rows] == list(range(1, len(rows) + 1))
         for row in rows:
-            assert {"i", "tool", "args", "ok", "text", "images", "t_wall", "t_rel_s", "t_sim", "judge"} <= set(row)
+            assert {"i", "tool", "args", "ok", "text", "images", "t_wall", "t_rel_s", "t_sim"} <= set(row)
+            assert "judge" not in row
             for path in row["images"]:
                 assert (srv.run_dir / path).is_file(), path
         first_obs = next(row for row in rows if row["tool"] == "observe")
@@ -333,10 +419,17 @@ def test_tabletop_pick_place_finish_trace():
         # frames are byte-identical to what was sent
         sent = base64.b64decode(obs["images"][0]["png_b64"])
         assert (srv.run_dir / f"frames/{obs['data']['call']:04d}_front.png").read_bytes() == sent
-        assert rows[-4]["judge"]["success"] is True                           # the finish call
+        jrows = srv.judge_rows()                                              # written at the episode end
+        jcalls = [j for j in jrows if not j.get("poll")]
+        assert [j["i"] for j in jcalls] == [row["i"] for row in rows], ([j["i"] for j in jcalls], len(rows))
+        fin = next(j for j in jcalls if j["i"] == rows[-4]["i"])               # the finish call
+        assert rows[-4]["tool"] == "finish" and fin["judge"]["success"] is True and fin["verdict"]["success"]
+        assert "details" in fin["verdict"]
+        assert any(j.get("poll") and j["judge"]["success"] for j in jrows)    # polled success flip
         ep = srv.episode()
         assert ep["success"] is True and ep["end_reason"] == "success" and ep["ended_at"]
         assert ep["n_finish_attempts"] == 2 and ep["n_grasp_attempts"] == 1 and ep["n_rejected"] == n_rej
+        assert ep["n_partial_moves"] == 2 and ep["n_batched_rejected"] == 0
         assert ep["n_actions"] == sum(ep["n_tool_calls"].get(t, 0) for t in ("move_to", "move_by", "gripper", "go_home")) - n_rej
         assert ep["time_to_success_s"] > 0 and ep["first_judge_success_s"] is not None
         assert ep["first_judge_success_s"] <= ep["time_to_success_s"] + 0.5
@@ -418,9 +511,12 @@ def test_cube_probe_guarded_yaw():
         y0 = srv.call("observe", cameras=["top"])["data"]["tcp"]["yaw"]
         r = srv.call("move_to", x=cube[0], y=cube[1], z=0.2, yaw=y0 + math.pi, note="yaw + pi == same grasp")
         assert r["ok"] and abs(r["data"]["tcp"]["yaw"] - y0) < 0.02, r["text"]        # no rotation at all
+        assert "the host used" in r["text"] and r["data"]["outcome"]["yaw_flipped_by_pi"]   # says so (m5)
         r = srv.call("move_to", x=cube[0], y=cube[1], z=0.2, yaw=1.0 + math.pi, note="rotate")
         assert r["ok"] and yaw_close(r["data"]["tcp"]["yaw"], 1.0), r["text"]
         assert abs(r["data"]["outcome"]["target_yaw"] - r["data"]["tcp"]["yaw"]) < 0.02
+        r = srv.call("move_to", x=cube[0], y=cube[1], z=0.2, yaw=1.0, note="the yaw I have")
+        assert r["ok"] and "the host used" not in r["text"], r["text"]            # requested exactly: no note
         r = srv.call("move_by", dyaw=-1.0, note="rotate back")
         assert r["ok"] and yaw_close(r["data"]["tcp"]["yaw"], 0.0), r["text"]
 
@@ -431,8 +527,12 @@ def test_cube_probe_guarded_yaw():
         r = srv.call("move_to", x=cube[0], y=cube[1], z=0.02, guarded=True, gripper="open",
                      note="guarded descent onto the cube")
         assert r["ok"] and "STOPPED (guarded)" in r["text"] and "touched an object" in r["text"], r["text"]
-        assert "skipped" in r["text"] and r["data"]["outcome"]["status"] == "contact"
+        assert "left" not in r["text"].split("\n")[0] and "right" not in r["text"].split("\n")[0]
+        # the gripper command also runs after a guarded contact stop
+        assert "Then gripper open after the contact stop: done" in r["text"] and "gripper: open" in r["text"], r["text"]
+        assert r["data"]["outcome"]["status"] == "contact" and r["data"]["gripper"]["opening_m"] > 0.03
         assert set(r["data"]["outcome"]["contact"]) == {"body", "other"}            # no privileged names
+        assert r["data"]["outcome"]["contact"]["body"] in ("finger", "palm", "held_object")
         assert 0.035 < r["data"]["tcp"]["z"] < 0.07, r["data"]["tcp"]
         ep = srv.episode()
         assert ep["n_guarded_stops"] == 1 and ep["n_grasp_attempts"] == 1
@@ -448,10 +548,14 @@ def test_strict_profile_plane_probe():
     with Server("cube_triple/task1_single_pnp", seed=0, profile="strict") as srv:
         info = srv.call("get_task_info")
         assert "RGB-only" in info["text"] and "at most 0.050 m" in info["text"]
+        assert "a farther target is rejected" in info["text"] and "PARTIAL" not in info["text"]
         r = srv.call("move_by", dx=0.08, note="too big for strict")
-        assert not r["ok"] and "limit is 0.050 m per call" in r["text"]
+        assert not r["ok"] and "target is 0.080 m from the current TCP; the limit is 0.050 m per call" in r["text"]
+        assert "No action was used." in r["text"]
+        r = srv.call("move_by", dx=0.0502, note="just over the limit")
+        assert not r["ok"] and "target is 0.0502 m from" in r["text"], r["text"]   # 4 decimals when needed
         r = srv.call("move_by", dyaw=0.5, note="rotation too big for strict")
-        assert not r["ok"] and "exceeds the limit of 0.35 rad" in r["text"]
+        assert not r["ok"] and "exceeds the limit of 0.35 rad" in r["text"] and "move_by(dyaw=0.35)" in r["text"]
         r = srv.call("move_by", dx=0.04, dyaw=0.3, note="small step is fine")
         assert r["ok"], r["text"]
         cal = info["data"]["cameras"]["top"]
@@ -462,24 +566,32 @@ def test_strict_profile_plane_probe():
         err = float(np.linalg.norm(np.asarray(r["data"]["points"][0]["xyz"]) - table_pt))
         RESULTS["probe plane (strict, table) err mm"] = round(1000 * err, 3)
         assert err < 0.002, err
-        assert srv.episode()["n_rejected"] == 2
+        assert srv.episode()["n_rejected"] == 3 and srv.episode()["n_partial_moves"] == 0
 
 
 def test_episode_end_conditions():
     """max_actions, finish attempts exhausted, give_up, wall-time budget (tiny custom profile via a .yaml path)."""
     prof = Path(tempfile.mkdtemp(prefix="arc_test_prof_")) / "tiny.yaml"
-    prof.write_text("name: tiny\nepisode:\n  max_actions: 3\n  max_finish_attempts: 1\n  max_wall_time_s: 3\n")
+    prof.write_text("name: tiny\nepisode:\n  max_actions: 3\n  max_finish_attempts: 1\n  max_wall_time_s: 8\n")
     try:
         with Server("cube_triple/task1_single_pnp", seed=0, profile=str(prof)) as srv:
-            # A: action budget
+            # A: action budget: after the last action only further actions are refused; observe, probe and
+            #    finish still work (m8); a failed finish without actions left ends the episode
             for k in range(3):
                 r = srv.call("gripper", command="close" if k % 2 == 0 else "open", note="spend the budget")
                 assert r["ok"]
-            assert "Episode is over (the action budget is used up). Stop now." in r["text"], r["text"]
+            assert "That was your last action" in r["text"] and "Episode is over" not in r["text"], r["text"]
+            r = srv.call("move_by", dz=0.02, note="one more")
+            assert not r["ok"] and "the action budget is used up (3/3 actions)" in r["text"] and "finish" in r["text"]
+            assert "No action was used." in r["text"]
+            assert srv.call("observe")["ok"] and srv.episode()["end_reason"] is None
+            r = srv.call("finish", status="success", note="claim with no actions left")
+            assert not r["ok"] and "No actions are left" in r["text"] and r["text"].endswith("Stop now."), r["text"]
             r = srv.call("observe")
             assert not r["ok"] and r["text"] == "Episode is over (the action budget is used up). Stop now."
-            assert srv.episode()["end_reason"] == "max_actions" and srv.episode()["n_actions"] == 3
-            assert srv.episode()["profile"] == "tiny"
+            ep = srv.episode()
+            assert ep["end_reason"] == "max_actions" and ep["n_actions"] == 3 and ep["n_rejected"] == 1
+            assert ep["n_finish_attempts"] == 1 and ep["profile"] == "tiny"
 
             # B: one finish attempt
             srv.admin("POST", "/admin/reset", {"seed": 0})
@@ -495,7 +607,7 @@ def test_episode_end_conditions():
             # D: wall-time budget (clock starts at the first call; the judge hook closes the episode)
             srv.admin("POST", "/admin/reset", {"seed": 0})
             assert srv.call("observe", cameras=["top"])["ok"]
-            time.sleep(3.6)
+            time.sleep(8.6)
             assert srv.episode()["end_reason"] == "max_wall_time"                 # ended without a call
             r = srv.call("observe")
             assert not r["ok"] and "wall-time budget is used up" in r["text"]
@@ -504,7 +616,7 @@ def test_episode_end_conditions():
             srv.admin("POST", "/admin/reset", {"seed": 0})
             replies = []
             movers = [threading.Thread(target=lambda: replies.append(
-                srv.call("move_by", dz=-0.02, note="racing the reset"))) for _ in range(3)]
+                srv.call("move_by", _think=False, dz=-0.02, note="racing the reset"))) for _ in range(3)]
             for t in movers:
                 t.start()
             time.sleep(0.05)
@@ -537,11 +649,156 @@ def test_finish_feedback_none():
         shutil.rmtree(prof.parent, ignore_errors=True)
 
 
+def test_one_motion_per_turn_and_admin_token_env():
+    """one_motion_per_turn: a motion/finish sent before the previous action reply could be seen is refused
+    (no action, no finish attempt); observe/probe are never limited. Admin token from ARC_ADMIN_TOKEN is used
+    and not written to disk."""
+    import threading
+    with Server("cube_triple/task1_single_pnp", seed=0, admin_token_env="tok-test-123") as srv:
+        assert not (srv.run_dir / "admin_token").exists()
+        assert srv._req("GET", "/admin/status", headers={"X-ARC-Admin": "wrong"})[0] == 403
+        assert srv.admin("GET", "/admin/status")["ok"]
+
+        r1 = srv.call("move_by", dz=0.02, note="first motion")
+        assert r1["ok"], r1["text"]
+        r2 = srv.call("move_by", _think=False, dz=0.02, note="sent right away, without looking")
+        assert not r2["ok"] and r2["data"]["rejected"] == "batched", r2["text"]
+        assert f"issued before you could see the previous result (#{r1['data']['call']})" in r2["text"]
+        assert "one at a time" in r2["text"] and "No action was used." in r2["text"]
+        assert np.allclose(tcp_of(r2), tcp_of(r1), atol=1e-3)
+        assert srv.call("observe", cameras=["top"])["ok"]                       # never limited
+        assert srv.call("probe", camera="top", points=[[320, 240]])["ok"]
+        r = srv.call("finish", _think=False, status="success", note="batched finish claim")
+        assert not r["ok"] and "Not submitted" in r["text"] and "No finish attempt was used" in r["text"], r["text"]
+
+        # parallel tool calls: both requests arrive together; one runs, the other is refused
+        time.sleep(0.5)
+        out: list[dict] = []
+        ths = [threading.Thread(target=lambda: out.append(
+            srv.call("move_by", _think=False, dz=-0.01, note="parallel call"))) for _ in range(2)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join(30)
+        assert sorted(o["ok"] for o in out) == [False, True], [o["text"] for o in out]
+        assert "issued before you could see" in next(o for o in out if not o["ok"])["text"]
+        time.sleep(0.5)
+        r = srv.call("move_by", _think=False, dz=0.01, note="after looking at the result")
+        assert r["ok"], r["text"]
+        ep = srv.episode()
+        assert ep["n_batched_rejected"] == 3 and ep["n_rejected"] == 2, ep
+        assert ep["n_actions"] == 3 and ep["n_finish_attempts"] == 0, ep
+
+
+def _inproc(task: str, **action_overrides):
+    """SimRuntime + ToolService in this process (physics on a thread) with profile action overrides."""
+    import dataclasses
+    import threading
+
+    from arc.server.profile import load_profile
+    from arc.server.runtime import SimRuntime
+    from arc.server.tools import ToolService
+    from arc.server.trace import TraceWriter
+
+    prof = load_profile("default")
+    prof = dataclasses.replace(prof, action=dataclasses.replace(prof.action, **action_overrides))
+    rt = SimRuntime(task, seed=0, viewer=False, realtime=False)
+    run_dir = tempfile.mkdtemp(prefix="arc_test_inproc_")
+    ts = ToolService(rt, prof, TraceWriter(run_dir), task_name=task, seed=0)
+    th = threading.Thread(target=rt.run, daemon=True)
+    th.start()
+
+    def call(tool, **args):
+        st, r = ts.call(tool, args)
+        assert st == 200, r["text"]
+        return r
+
+    def close():
+        rt.request_stop()
+        th.join(5)
+        rt.close()
+        shutil.rmtree(run_dir, ignore_errors=True)
+    return rt, call, close
+
+
+def test_yaw_wrist_settle_inproc():
+    """Panda: (a) of two yaw equivalents within the rotation limit the host picks the one that keeps the wrist
+    near its home angle; (b) rotating on in one direction ends in a rejection that names go_home and, when
+    possible, the concrete other-way rotation, which then works; (c) replies are measured after settling (the
+    TCP reported in a reply matches an observe 1.5 s later)."""
+    rt, call, close = _inproc("tabletop/apple_in_bowl", one_motion_per_turn=False)
+    try:
+        wadr = rt.ids["arm_qpos_adr"][-1]
+        home_w = float(rt.robot.home_qpos[-1])
+
+        def wrist():
+            return float(rt.snapshot().qpos[wadr])
+
+        def reach(p, yaw=None):
+            for _ in range(6):
+                r = call("move_to", x=p[0], y=p[1], z=p[2], yaw=yaw, note="go there")
+                assert r["ok"], r["text"]
+                if "OK: reached" in r["text"]:
+                    return r
+            raise AssertionError(r["text"])
+
+        c = (0.45, 0.0, 0.25)
+        reach(c, yaw=0.0)
+        # (c) settle: reply vs. a later observe
+        drifts = []
+        for yaw, z in ((0.0, 0.12), (0.8, 0.25), (-0.8, 0.12), (0.0, 0.25)):
+            r = reach((c[0], c[1], z), yaw=yaw)
+            assert r["data"]["outcome"]["settled"], r["text"]
+            time.sleep(1.5)
+            drifts.append(float(np.linalg.norm(tcp_of(call("observe", cameras=["top"])) - tcp_of(r))))
+        RESULTS["Panda reply-vs-observe(+1.5 s) TCP drift mm (max)"] = round(1000 * max(drifts), 2)
+        assert max(drifts) < 0.004, drifts
+
+        # (a) two equivalents within the limit: rotating on by +1.56 would take the wrist ~2.6 rad from home,
+        #     the equivalent -1.58 brings it back near home
+        r = call("move_by", dyaw=1.0, note="turn a bit")
+        assert r["ok"], r["text"]
+        w1 = wrist()
+        r = call("move_by", dyaw=1.56, note="turn about a quarter turn more")
+        assert r["ok"] and r["data"]["outcome"]["yaw_flipped_by_pi"] and "the host used" in r["text"], r["text"]
+        assert abs(wrist() - home_w) < 1.0 and abs(wrist() - w1) > 1.3, (w1, wrist(), home_w)
+        RESULTS["wrist-friendly yaw: |wrist - home| after a ~pi/2 request (rad)"] = round(abs(wrist() - home_w), 2)
+
+        # (b) keep rotating one way until the wrist limit; the rejection explains the recovery
+        reach(c, yaw=0.0)
+        rej = None
+        for _ in range(8):
+            r = call("move_by", dyaw=1.5, note="keep turning the same way")
+            if not r["ok"]:
+                rej = r
+                break
+        assert rej is not None and rej["data"]["rejected"] == "ik", "the wrist never reached its limit"
+        assert "go_home" in rej["text"], rej["text"]
+        RESULTS["wrist-limit rejection text"] = rej["text"].splitlines()[0][:400]
+        import re
+        num = r"(-?[0-9]+\.[0-9]+)"
+        m = re.search(rf"first move_by\(dyaw={num}\) without translation, then move_to\(x={num}, y={num}, "
+                      rf"z={num}, yaw={num}\)", rej["text"])
+        if m:
+            RESULTS["wrist-limit rejection suggests the other way"] = True
+            r = call("move_by", dyaw=float(m.group(1)), note="turn the other way as suggested")
+            assert r["ok"], r["text"]
+            x, y, z, yaw = (float(m.group(k)) for k in range(2, 6))
+            r = call("move_to", x=x, y=y, z=z, yaw=yaw, note="then the suggested move")
+            assert r["ok"] and abs(math.sin(r["data"]["tcp"]["yaw"] - yaw)) < 0.03, r["text"]
+        r = call("go_home", note="recover")
+        assert r["ok"] and "home pose" in r["text"], r["text"]
+        assert abs(wrist() - home_w) < 0.02
+    finally:
+        close()
+
+
 # =============================================================================================== runner
 def main() -> int:
     tests = [test_profile_merge, test_parse_args_and_yaw, test_tabletop_pick_place_finish_trace,
              test_cube_probe_guarded_yaw, test_strict_profile_plane_probe, test_episode_end_conditions,
-             test_finish_feedback_none]
+             test_finish_feedback_none, test_one_motion_per_turn_and_admin_token_env,
+             test_yaw_wrist_settle_inproc]
     only = sys.argv[1:]
     failed = 0
     for t in tests:

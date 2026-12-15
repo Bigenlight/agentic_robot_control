@@ -104,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("move_by")
     for k in ("dx", "dy", "dz"):
-        sp.add_argument(f"--{k}", type=float, default=0.0, help=PARAM_DOCS[k] + " Default 0.")
+        sp.add_argument(f"--{k}", type=float, default=0.0, help=PARAM_DOCS[k])
     sp.add_argument("--dyaw", type=float, default=0.0, help=PARAM_DOCS["dyaw"])
     motion_extras(sp)
 

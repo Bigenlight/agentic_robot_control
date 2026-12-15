@@ -34,8 +34,10 @@ SERVER_INSTRUCTIONS = (
     "TCP = tool centre point, the midpoint between the finger pads. Grasps are top-down; only the yaw about +z "
     "is free. Start with get_task_info, then observe. Every action blocks until the motion is done and returns "
     "the MEASURED result plus fresh camera images; each image is also saved as a PNG (paths listed in the "
-    "reply) so you can re-open it later. The host enforces all limits and explains rejections (the robot does "
-    "not move then). Success is decided by an external judge when you call finish."
+    "reply) so you can re-open it later. Send ONE motion at a time and look at its result before the next one: "
+    "a motion sent in the same batch as another is refused. The host enforces all limits and explains "
+    "rejections (the robot does not move then and no action is used). Success is decided by an external judge "
+    "when you call finish."
 )
 
 TOOL_DOCS = {
@@ -54,35 +56,44 @@ TOOL_DOCS = {
         "Pixels -> 3D points in the robot base frame [m]. Give pixel coordinates (u, v) on the LATEST image you "
         "received from `camera` (read them off the grid). Returns x, y, z for each point, or 'no surface "
         "(background)'. Depth mode (default) returns the visible surface point, e.g. the z of an object's top "
-        "face; plane mode (RGB-only setups, see get_task_info) intersects the pixel's viewing ray with the "
-        "horizontal plane z = plane_z. Typical use: probe the centre of an object's top face to get a grasp "
-        "target. Read-only, free (no action budget)."
+        "face; translucent goal markers are invisible to it (it returns the surface behind them). If plane_z is "
+        "given (any mode), the pixel's viewing ray is intersected with the horizontal plane z = plane_z instead - "
+        "use it for markers (plane_z = the marker's centre height) and in plane mode (RGB-only setups, see "
+        "get_task_info), where null means the table height. Typical use: probe the centre of an object's top "
+        "face to get a grasp target. Read-only, free (no action budget)."
     ),
     "move_to": (
         "Move the TCP in a straight line to the absolute target (x, y, z) [m] in the robot base frame, gripper "
-        "pointing straight down and rotated by yaw. Blocks until the motion ends, then returns the MEASURED "
-        "result (reached pose, error, contacts) and fresh images. The host validates every request (workspace "
-        "bounds, max distance and max yaw change per call, reachability; values in get_task_info): a rejected "
-        "request moves nothing and the reply says why. If `gripper` is given it runs after the motion. "
-        "Costs 1 action."
+        "pointing straight down and rotated by yaw. Blocks until the motion ends and the arm has settled, then "
+        "returns the MEASURED result (reached pose, error, contacts) and fresh images. The host validates every "
+        "request (workspace bounds, max yaw change per call, reachability; values in get_task_info): a rejected "
+        "request moves nothing, costs no action, and the reply says why. A target farther than the per-call "
+        "distance limit is approached by exactly that limit along the line and the reply starts with PARTIAL "
+        "and gives the remaining distance (call again) - in strict setups it is rejected instead (see "
+        "get_task_info). If `gripper` is given it runs after the motion, also after a guarded contact stop, but "
+        "not after a PARTIAL move. One motion per turn: a motion sent before you saw the previous action's "
+        "result (e.g. several motions as parallel calls) is refused. Costs 1 action."
     ),
     "move_by": (
         "Relative move: target = MEASURED current TCP + (dx, dy, dz) [m] in the robot base frame, yaw = current "
-        "yaw + dyaw [rad]. Otherwise identical to move_to (same validation, result, images; costs 1 action)."
+        "yaw + dyaw [rad]; omitted components are 0. Otherwise identical to move_to (same validation, limits, "
+        "result, images; a PARTIAL reply gives the remaining dx, dy, dz; one motion per turn; costs 1 action)."
     ),
     "gripper": (
         "Open or close the gripper and wait until it settles; the arm does not move. 'close' squeezes until "
         "the fingers stop (a grasp attempt). The reply gives the finger opening [m] and tactile contact "
-        "('holding' = both fingers touch the same object). Costs 1 action."
+        "('something is held between the fingers' = both fingers touch the same object). Costs 1 action."
     ),
     "go_home": (
         "Move the arm back to its home pose (joint-space motion; the gripper is unchanged). Use it to clear the "
-        "camera views or to recover from an awkward pose. Costs 1 action."
+        "camera views or to recover from an awkward pose (e.g. when a move is refused because a joint, often the "
+        "wrist, is at its limit). Costs 1 action."
     ),
     "finish": (
         "End the task. status='success' submits your claim that the task is complete; an external judge checks "
         "the scene and the reply tells you whether to keep working (finish attempts are limited). "
-        "status='give_up' ends the episode immediately as a failure. Does not use the action budget."
+        "status='give_up' ends the episode immediately as a failure. Does not use the action budget and is still "
+        "possible after all actions are used up."
     ),
 }
 
@@ -90,24 +101,30 @@ PARAM_DOCS = {
     "cameras": "Camera labels to render, e.g. [\"front\", \"wrist\"] (see get_task_info). Omit/null = default set.",
     "camera": "Label of the camera whose latest image the pixels refer to, e.g. \"top\".",
     "points": "1-8 pixel coordinates [[u, v], ...] (u = column from the left, v = row from the top).",
-    "plane_z": "Plane mode only: height z [m, base frame] of the horizontal plane to intersect. "
-               "Null = table height.",
+    "plane_z": "Optional height z [m, base frame]. If given (any probe mode), the pixel ray is intersected with "
+               "the horizontal plane z = plane_z instead of using depth, e.g. a marker's centre height or an "
+               "object's estimated top. Null = depth (depth mode) or the table height (plane mode).",
     "x": "Target TCP x [m], base frame (+x = forward, away from the robot).",
     "y": "Target TCP y [m], base frame (+y = robot's left).",
     "z": "Target TCP z [m], base frame (+z = up).",
     "yaw": "Gripper rotation about +z [rad]: 0 = fingers close along the base y axis, +pi/2 = along x "
-           "(equivalent modulo pi). Null = keep the current yaw.",
-    "dx": "Change of TCP x [m] (+ = forward, away from the robot).",
-    "dy": "Change of TCP y [m] (+ = robot's left).",
-    "dz": "Change of TCP z [m] (+ = up).",
+           "(equivalent modulo pi; the host may use the equivalent +-pi and says so). Null = keep the current yaw.",
+    "dx": "Change of TCP x [m] (+ = forward, away from the robot). Default 0.",
+    "dy": "Change of TCP y [m] (+ = robot's left). Default 0.",
+    "dz": "Change of TCP z [m] (+ = up). Default 0.",
     "dyaw": "Change of yaw [rad] (+ = counter-clockwise seen from above). Default 0.",
-    "gripper": "'open' or 'close' after the motion (close = squeeze, a grasp attempt). Null = leave as is.",
+    "gripper": "'open' or 'close' after the motion (close = squeeze, a grasp attempt); also runs after a guarded "
+               "contact stop, not after a PARTIAL move. Null = leave as is.",
     "guarded": "true = stop the motion at the first unexpected contact (e.g. when descending onto objects or "
                "the table). Null = harness default.",
     "command": "'open' or 'close'.",
     "status": "'success' (claim the task is complete; the judge decides) or 'give_up' (stop for good).",
     "note": "Required (>= 3 characters): one short sentence on what you see and why you do this (logged).",
 }
+
+NOTE_MIN_LENGTH = 3     # the server rejects shorter notes
+# shown to the agent when the sim server is down: must not invite looking for the simulator
+UNREACHABLE_MSG = "The robot is temporarily unreachable; wait a few seconds and retry; if it persists, stop."
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -176,13 +193,11 @@ class SimClient:
         except urllib.error.URLError as e:
             if isinstance(e.reason, (TimeoutError, socket.timeout)):
                 raise SimTimeout(self._timeout_msg(what, timeout)) from None
-            raise SimUnreachable(f"Robot server not reachable at {self.url} — is the simulation running? "
-                                 f"({e.reason})") from None
+            raise SimUnreachable(UNREACHABLE_MSG) from None
         except (TimeoutError, socket.timeout):
             raise SimTimeout(self._timeout_msg(what, timeout)) from None
-        except (http.client.RemoteDisconnected, ConnectionError) as e:
-            raise SimUnreachable(f"Robot server at {self.url} closed the connection during {what} "
-                                 f"(it may have shut down): {e}") from None
+        except (http.client.RemoteDisconnected, ConnectionError):
+            raise SimUnreachable(UNREACHABLE_MSG) from None
         try:
             return json.loads(raw.decode("utf-8"))
         except ValueError:
@@ -190,8 +205,8 @@ class SimClient:
                                  f"{raw[:200].decode('utf-8', 'replace')}") from None
 
     def _timeout_msg(self, what, timeout):
-        return (f"Robot server at {self.url} did not answer within {timeout:.0f} s ({what}). The robot may still "
-                f"be moving; call observe to check the current state.")
+        return (f"The robot did not answer within {timeout:.0f} s ({what}). It may still be moving; call observe "
+                "to check the current state.")
 
     # ------------------------------------------------------------------ API
     def call(self, tool: str, **args) -> dict:
@@ -215,7 +230,7 @@ class SimClient:
                 if time.monotonic() >= t_end:
                     raise
             if time.monotonic() >= t_end:
-                raise SimUnreachable(f"Robot server at {self.url} not healthy after {timeout_s:.0f} s")
+                raise SimUnreachable(f"Robot server at {self.url} not healthy after {timeout_s:.0f} s")  # operator-facing
             time.sleep(poll_s)
 
     def admin(self, method: str, path: str, body=None) -> dict:

@@ -8,11 +8,13 @@ from __future__ import annotations
 import csv
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import tomllib
 from pathlib import Path
 
@@ -118,6 +120,36 @@ def test_parse_claude_init_audit_flags():
     assert integ["flags"].get("memory_enabled") == 1
 
 
+def test_parse_claude_subagents_shell_and_api_fields():
+    lines = _jl(
+        {"type": "system", "subtype": "init", "cwd": str(WS), "mcp_servers": [{"name": "robot", "status": "connected"}]},
+        {"type": "assistant", "message": {"id": "a", "content": [
+            {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "ls frames"}},
+            {"type": "tool_use", "id": "b2", "name": "Bash", "input": {"command": "cat notes.md"}}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "api_error_status": None,
+         "subagent_stats": {"spawned": 0}, "usage": {}, "permission_denials": [{"tool": "x"}]},
+    )
+    r = parse_logs.parse_claude_stream(lines, WS, allow_bash=True)
+    assert r["n_shell_commands"] == 2 and r["integrity"]["ok"] is True and r["permission_denials"] == 1
+    assert r["result_subtype"] == "success" and r["result_is_error"] is False and r["subagents_spawned"] == 0
+    # a sub-agent: Agent tool call + sidechain messages (parent_tool_use_id) + subagent_stats
+    lines2 = _jl(
+        {"type": "assistant", "message": {"id": "a", "content": [
+            {"type": "tool_use", "id": "g", "name": "Agent", "input": {"prompt": "do it", "model": "opus"}}]}},
+        {"type": "assistant", "parent_tool_use_id": "g", "message": {"id": "s1", "usage": {"output_tokens": 999},
+                                                                     "content": [{"type": "tool_use", "id": "s",
+                                                                                  "name": "mcp__robot__observe",
+                                                                                  "input": {}}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "subagent_stats": {"spawned": 1}, "usage": {}},
+    )
+    r2 = parse_logs.parse_claude_stream(lines2, WS)
+    integ = r2["integrity"]
+    assert integ["ok"] is False and "subagent_activity" in integ["hard_flags"]
+    assert integ["flags"]["subagent_activity"] == 3                     # tool, sidechain, subagent_stats
+    assert "robot.observe" not in r2["tool_calls"]                        # sub-agent calls are not the main agent's
+    assert r2["subagents_spawned"] == 1
+
+
 # ---------------------------------------------------------------------------------------------- Codex logs
 def _codex_sample(ws: Path = WS) -> list[str]:
     return _jl(
@@ -154,10 +186,85 @@ def test_parse_codex_jsonl():
     assert r["thread_id"] == "th_1" and r["final_message"] == "All done."
     tc = r["tool_calls"]
     assert tc["robot.get_task_info"] == 1 and tc["robot.move_by"] == 1 and tc["shell"] == 2 and tc["file_change"] == 1
-    assert r["n_robot_tool_calls"] == 2
+    assert r["n_robot_tool_calls"] == 2 and r["n_shell_commands"] == 2 and r["n_turn_failed"] == 0
     integ = r["integrity"]
     assert integ["ok"] is False and "sim_internals_shell" in integ["hard_flags"]
     assert not any("notes.md" in v["detail"] for v in integ["violations"])
+    assert "subagent_activity" not in integ["flags"]
+
+
+def test_parse_codex_subagents_and_failures():
+    lines = _jl(
+        {"type": "thread.started", "thread_id": "main"},
+        {"type": "item.completed", "item": {"id": "c1", "type": "collab_tool_call", "tool": "spawn_agent",
+                                            "model": "gpt-6-luna"}},
+        {"type": "thread.started", "thread_id": "child"},
+        {"type": "item.completed", "item": {"id": "c2", "type": "mcp_tool_call", "server": "collaboration",
+                                            "tool": "wait_agent", "arguments": {}}},
+        {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2, "cache_write_input_tokens": 4}},
+    )
+    r = parse_logs.parse_codex_jsonl(lines, WS)
+    integ = r["integrity"]
+    assert integ["ok"] is False and integ["flags"]["subagent_activity"] == 3   # collab item, collaboration tool, 2 threads
+    assert r["thread_id"] == "main" and r["usage"]["cache_creation_tokens"] == 4
+    bad = _jl({"type": "thread.started", "thread_id": "t"},
+              {"type": "item.completed", "item": {"id": "e", "type": "error",
+                                                  "message": "Model metadata for `gpt-6-sol` not found."}},
+              {"type": "error", "message": "The 'gpt-6-sol' model is not supported when using Codex with a ChatGPT account."},
+              {"type": "turn.failed", "error": {"message": "The 'gpt-6-sol' model is not supported ..."}})
+    rb = parse_logs.parse_codex_jsonl(bad, WS)
+    assert rb["n_turn_failed"] == 1 and rb["n_tool_calls"] == 0 and rb["integrity"]["ok"] is True
+    assert parse_logs.api_error_in(rb["errors"]) and not parse_logs.api_error_in(["moved 3 cm"])
+    ro = parse_logs.parse_codex_rollout(_jl({"type": "response_item", "payload": {
+        "type": "function_call", "name": "spawn_agent", "namespace": "collaboration", "arguments": "{}"}}), WS)
+    assert "subagent_activity" in ro["integrity"]["hard_flags"]
+
+
+def test_merge_codex_rollout_usage_and_model():
+    stopped = _jl({"type": "thread.started", "thread_id": "t"},
+                  {"type": "item.completed", "item": {"id": "a", "type": "mcp_tool_call", "server": "robot",
+                                                      "tool": "observe"}})      # killed before turn.completed
+    parsed = parse_logs.parse_codex_jsonl(stopped, WS)
+    assert parsed["usage"]["source"] == "none" and parsed["model_resolved"] is None
+    roll = parse_logs.parse_codex_rollout(_jl(
+        {"type": "session_meta", "payload": {"cwd": str(WS)}},
+        {"type": "turn_context", "payload": {"model": "gpt-6-luna", "effort": "low"}},
+        {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+            "input_tokens": 900, "cached_input_tokens": 500, "output_tokens": 40, "reasoning_output_tokens": 10}}}},
+        {"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "arguments": "{}"}}), WS)
+    parse_logs.merge_codex_rollout(parsed, roll)
+    assert parsed["usage"]["total_tokens"] == 940 and parsed["usage"]["source"] == "codex_rollout"
+    assert parsed["model_resolved"] == "gpt-6-luna" and parsed["model_resolved_source"] == "codex_rollout"
+    assert parsed["integrity"]["ok"] is False and "subagent_activity" in parsed["integrity"]["hard_flags"]
+    done = parse_logs.parse_codex_jsonl(_codex_sample(), WS)
+    parse_logs.merge_codex_rollout(done, roll)
+    assert done["usage"]["source"] == "turn.completed"          # complete jsonl usage is kept
+
+
+def test_strip_inline_images():
+    big = "iVBORw0KGgo" + "A" * 50000
+    lines = _jl(
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": [
+            {"type": "text", "text": "Saved: frames/0001_front.png"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": big}}]}],
+         }, "tool_use_result": {"content": [{"type": "image", "data": big, "mimeType": "image/png"}]}},
+        {"type": "item.completed", "item": {"type": "mcp_tool_call", "result": {"content": [
+            {"type": "image", "data": big, "mimeType": "image/png"}]}}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "short"}]}},
+    )
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "ev.jsonl"
+        p.write_text("\n".join(lines) + "\nnot json\n")
+        st = parse_logs.strip_inline_images(p)
+        assert st["images"] == 3 and st["bytes_after"] < 3000 < st["bytes_before"]
+        out = p.read_text().splitlines()
+        assert out[-1] == "not json" and len(out) == 4
+        ev = json.loads(out[0])
+        img = ev["message"]["content"][0]["content"][1]["source"]
+        assert img["media_type"] == "image/png" and "stripped by arc.eval" in img["data"] and "50011" in img["data"]
+        assert ev["message"]["content"][0]["content"][0]["text"] == "Saved: frames/0001_front.png"
+        assert json.loads(out[2]) == json.loads(lines[2])          # untouched line
+        assert parse_logs.strip_inline_images(p)["images"] == 0    # idempotent
 
 
 def test_parse_codex_cli_robot_calls_are_legit():
@@ -203,6 +310,9 @@ def test_integrity_path_helpers():
 # ---------------------------------------------------------------------------------------------- workspace
 def test_workspace_creation_outside_repo():
     with tempfile.TemporaryDirectory() as td:
+        auto = workspace.create_workspace(root=Path(td))              # default: opaque random name
+        assert len(auto.name) == 16 and all(c in "0123456789abcdef" for c in auto.name)
+        assert workspace.new_workspace_name() != workspace.new_workspace_name()
         ws = workspace.create_workspace("20260101_000000_claude-sonnet-low_x_s0", root=Path(td))
         assert ws.is_dir() and not str(ws.resolve()).startswith(str(isolation.REPO_ROOT))
         tmpl = (workspace.TEMPLATE_DIR / "AGENTS.md").read_text()
@@ -289,7 +399,9 @@ def test_claude_command_isolation_flags():
 
 def test_claude_env_isolation():
     base = {"PATH": "/usr/bin", "HOME": "/home/u", "CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli",
-            "CLAUDE_CONFIG_DIR": "/home/u/.claude", "CLAUDE_CODE_SSE_PORT": "123", "ANTHROPIC_MODEL": "x"}
+            "CLAUDE_CONFIG_DIR": "/home/u/.claude", "CLAUDE_CODE_SSE_PORT": "123", "ANTHROPIC_MODEL": "x",
+            "CLAUDE_PID": "42", "CLAUDE_EFFORT": "xhigh", "ARC_ADMIN_TOKEN": "secret", "ARC_SIM_URL": "http://x",
+            "CODEX_HOME": "/home/u/.codex", "ANTHROPIC_DEFAULT_SONNET_MODEL": "y", "XDG_CONFIG_HOME": "/home/u/.config"}
     with tempfile.TemporaryDirectory() as td:
         env = isolation.claude_env("low", Path(td), base=base)
         assert env["CLAUDE_CONFIG_DIR"] == str(Path(td) / "claude_home")
@@ -297,12 +409,18 @@ def test_claude_env_isolation():
         for k, v in isolation.CLAUDE_ENV_TOGGLES.items():
             assert env[k] == v
         assert "CLAUDECODE" not in env and "CLAUDE_CODE_ENTRYPOINT" not in env and "CLAUDE_CODE_SSE_PORT" not in env
+        assert "CLAUDE_PID" not in env and "CLAUDE_EFFORT" not in env          # inherited CLAUDE_* stripped
+        assert not any(k.startswith("ARC_") for k in env)                      # admin token never reaches agents
+        assert "ANTHROPIC_MODEL" not in env and "ANTHROPIC_DEFAULT_SONNET_MODEL" not in env and "CODEX_HOME" not in env
         assert "CLAUDE_CODE_DISABLE_CLAUDE_MDS" not in env          # would remove the harness file
-        assert env["PATH"] == "/usr/bin" and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+        assert env["PATH"] == "/usr/bin" and "CLAUDE_CODE_OAUTH_TOKEN" not in env and env["HOME"] == "/home/u"
         (Path(td) / "claude_oauth_token").write_text("tok123\n")
         assert isolation.claude_env("low", Path(td), base=base)["CLAUDE_CODE_OAUTH_TOKEN"] == "tok123"
         cenv = isolation.codex_env(Path(td), base=base)
         assert cenv["CODEX_HOME"] == str(Path(td) / "codex_home") and "CLAUDECODE" not in cenv
+        assert cenv["HOME"] == str(Path(td) / "codex_user_home") != base["HOME"]   # hides ~/.agents/skills
+        assert cenv["XDG_CONFIG_HOME"].startswith(cenv["HOME"]) and not any(k.startswith("ARC_") for k in cenv)
+        assert "CLAUDE_PID" not in cenv and cenv["PATH"] == "/usr/bin"
 
 
 def test_codex_command_isolation_flags():
@@ -316,11 +434,70 @@ def test_codex_command_isolation_flags():
     assert 'model_reasoning_effort="low"' in cs
     assert 'mcp_servers.robot.default_tools_approval_mode="approve"' in cs
     assert any(c.startswith("mcp_servers.robot.command=") for c in cs)
-    for f in ("--json", "--skip-git-repo-check", "--ephemeral", "--dangerously-bypass-approvals-and-sandbox"):
+    for f in ("--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"):
         assert f in cmd, f
     assert cmd[cmd.index("-C") + 1] == str(ws) and cmd[cmd.index("-o") + 1] == "/r/last.txt"
+    disabled = {cmd[i + 1] for i, c in enumerate(cmd) if c == "--disable"}
+    assert {"apps", "plugins", "image_generation"} <= disabled and "multi_agent" not in disabled   # deprecated flag
+    assert "agents.enabled=false" in cs and "skills.bundled.enabled=false" in cs and 'web_search="disabled"' in cs
+    assert "--ephemeral" not in cmd                         # rollout kept for usage / model (moved to the run dir)
+    for c in cs:                                            # every -c value must be valid TOML
+        tomllib.loads(f"v = {c.split('=', 1)[1]}")
+    assert "-s" not in cmd
     ci = run_agent.build_codex_cmd("PROMPT", "m", "low", ws, ov, interactive=True, binary="codex")
-    assert "exec" not in ci and "--json" not in ci and ci[-1] == "PROMPT" and "-C" in ci
+    assert "exec" not in ci and "--json" not in ci and ci[-1] == "PROMPT" and "-C" in ci and "--disable" in ci
+    cw = run_agent.build_codex_cmd("P", "m", None, ws, ov, sandbox="workspace-write")
+    assert cw[cw.index("-s") + 1] == "workspace-write" and 'approval_policy="never"' in cw
+    assert "--dangerously-bypass-approvals-and-sandbox" not in cw
+    try:
+        run_agent.build_codex_cmd("P", "m", None, ws, ov, sandbox="none")
+        raise AssertionError("unknown sandbox mode must be refused")
+    except ValueError:
+        pass
+    assert run_agent.capabilities_of("claude") == "files" and run_agent.capabilities_of("claude", True) == "files+shell"
+    assert run_agent.capabilities_of("codex") == "files+shell"
+    assert run_agent.sandbox_of("codex", "workspace-write") == "workspace-write" and run_agent.sandbox_of("claude") == "none"
+
+
+def test_codex_prompt_audit():
+    home = Path("/b/.bench/codex_home")
+    ws = Path("/w/ws1")
+
+    def items(skills_roots=(), skills=(), collab=False, apps=False, agents_md=(str(ws),)):
+        tools = [{"type": "namespace", "name": "functions", "tools": [
+            {"type": "custom", "name": "exec", "description": "x\n### `exec_command`\n...\n### `view_image`\n"},
+            {"type": "function", "name": "wait"}]}]
+        if collab:
+            tools.append({"type": "namespace", "name": "collaboration", "tools": [
+                {"type": "function", "name": "spawn_agent"}, {"type": "function", "name": "wait_agent"}]})
+        text = ""
+        if skills_roots:
+            text += "<skills_instructions>\n### Skill roots\n" + "".join(
+                f"- `r{i}` = `{r}`\n" for i, r in enumerate(skills_roots)) + "### Available skills\n" + "".join(
+                f"- {s}: does things (file: r0/{s}/SKILL.md)\n" for s in skills) + "</skills_instructions>"
+        if apps:
+            text += "\n<tools>\nDeferred tool namespaces:\n- mcp__codex_apps__gmail: Gmail tools\n</tools>"
+        if collab:
+            text += "\n<multi_agent_role>You are /root</multi_agent_role>"
+        text += "".join(f"\n# AGENTS.md instructions for {a}\n<INSTRUCTIONS>x</INSTRUCTIONS>" for a in agents_md)
+        return [{"type": "additional_tools", "tools": tools},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}]
+
+    clean = isolation.audit_codex_prompt_input(items())
+    assert clean["tools"] == ["functions.exec", "functions.wait"] and clean["nested_tools"] == ["exec_command", "view_image"]
+    assert clean["subagent_tools"] == [] and isolation.codex_audit_problems(clean, home, ws) == ([], [])
+    leaky = isolation.audit_codex_prompt_input(items(
+        skills_roots=["/home/u/.agents/skills", str(home / "skills/.system")], skills=["orchestrate", "imagegen"],
+        collab=True, apps=True, agents_md=(str(ws), "/home/u")))
+    assert leaky["skills"] == ["orchestrate", "imagegen"] and leaky["deferred_namespaces"] == ["mcp__codex_apps__gmail"]
+    assert leaky["subagent_tools"] == ["spawn_agent", "wait_agent"] and leaky["multi_agent_instructions"]
+    problems, _ = isolation.codex_audit_problems(leaky, home, ws)
+    text = " | ".join(problems)
+    assert len(problems) == 4 and ".agents/skills" in text and "codex_apps" in text and "sub-agent" in text \
+        and "/home/u" in text
+    bundled = isolation.audit_codex_prompt_input(items(skills_roots=[str(home / "skills/.system")], skills=["imagegen"]))
+    p2, w2 = isolation.codex_audit_problems(bundled, home, ws)
+    assert p2 == [] and "imagegen" in w2[0]                                    # bundled skills: warning only
 
 
 def test_server_cmd_and_run_id():
@@ -337,6 +514,39 @@ def test_server_cmd_and_run_id():
     assert run_agent.default_timeout_s("default") == 2400 + 300
     assert run_agent.episode_over({"episode": {"end_reason": "success"}})
     assert not run_agent.episode_over({"episode": {"end_reason": None, "ended_at": None}})
+
+
+def test_harness_sha_covers_agent_visible_parts():
+    task = "cube_triple/task1_single_pnp"
+    parts = run_agent.harness_parts(task, "default", "PROMPT")
+    for k in ("template", "hints", "scene", "prompt", "profile", "arc/harness/client.py", "arc/harness/mcp_server.py",
+              "arc/harness/cli.py", "arc/server/tools.py"):
+        assert k in parts and len(parts[k]) == 12, k
+    a = run_agent.harness_sha(task, "default", "PROMPT")
+    assert a == run_agent.harness_sha(task, "default", "PROMPT")              # deterministic
+    assert a != run_agent.harness_sha(task, "default", "PROMPT2")             # prompt matters
+    assert a != run_agent.harness_sha(task, "strict", "PROMPT")               # profile matters
+    assert a != run_agent.harness_sha("tabletop/apple_in_bowl", "default", "PROMPT")   # hints + scene text
+
+
+def test_validity_and_progress():
+    ok = {"client": "claude", "runner_stop_reason": "agent_exited", "n_agent_tool_calls": 5, "n_tool_calls": {"observe": 5},
+          "result_is_error": False, "result_subtype": "success", "success": False}
+    assert run_agent.assess_validity(ok) == (True, [])
+    assert run_agent.assess_validity({**ok, "runner_stop_reason": "timeout"})[0] is True        # agent's own failure
+    assert run_agent.assess_validity({**ok, "runner_stop_reason": "interrupted"}) == (False, ["interrupted"])
+    assert run_agent.assess_validity({**ok, "runner_stop_reason": "server_died"}) == (False, ["server_died"])
+    assert run_agent.assess_validity({**ok, "n_agent_tool_calls": 0, "n_tool_calls": {}}) == (False, ["no_tool_calls"])
+    assert run_agent.assess_validity({**ok, "n_agent_tool_calls": None, "n_tool_calls": {"observe": 2}})[0] is True
+    assert run_agent.assess_validity({**ok, "result_is_error": True}) == (False, ["api_error"])
+    assert run_agent.assess_validity({**ok, "result_is_error": True, "result_subtype": "error_max_turns"})[0] is True
+    assert run_agent.assess_validity({**ok, "api_error_status": 529}) == (False, ["api_error"])
+    assert run_agent.assess_validity({**ok, "api_error_status": 529, "success": True})[0] is True
+    cx = {"client": "codex", "runner_stop_reason": "agent_exited", "n_agent_tool_calls": 0, "n_tool_calls": {},
+          "n_turn_failed": 1}
+    assert run_agent.assess_validity(cx) == (False, ["no_tool_calls", "api_error"])
+    assert run_agent.episode_progress({"judge_final": {"progress": 0.6667}}) == 0.6667
+    assert run_agent.episode_progress({"progress": 1}) == 1.0 and run_agent.episode_progress({}) is None
 
 
 def test_seed_trust():
@@ -362,7 +572,7 @@ def test_seed_trust():
 def _row(**kw):
     base = {"run_id": "r", "client": "claude", "model": "sonnet", "effort": "low", "task": "t/a", "seed": 0,
             "success": False, "n_actions": 10, "n_grasp_attempts": 1, "n_finish_attempts": 1, "cost_usd": 1.0,
-            "total_tokens": 1000, "integrity_ok": True, "interactive": False}
+            "total_tokens": 1000, "integrity_ok": True, "interactive": False, "valid": True}
     base.update(kw)
     return {k: ("" if v is None else v) for k, v in base.items()}
 
@@ -393,12 +603,46 @@ def test_report_aggregation_and_csv_schema_change():
         assert "2/3 (67%)" in table and "$2.00" in table and "median TTS s" in table
 
 
+def test_report_validity_grouping_and_progress():
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "results.csv"
+        report.append_csv(p, _row(success=True, progress=1.0, harness_sha="h1", profile="default"))
+        report.append_csv(p, _row(success=False, progress=0.5, harness_sha="h1", profile="default"))
+        report.append_csv(p, _row(success=False, valid=False, invalid_reasons="api_error", harness_sha="h1",
+                                  profile="default"))
+        report.append_csv(p, _row(success=True, harness_sha="h2", profile="default"))             # other harness
+        report.append_csv(p, _row(success=True, harness_sha="h1", profile="strict"))              # other profile
+        report.append_csv(p, _row(success=True, harness_sha="h1", profile="default", allow_bash=True))   # files+shell
+        report.append_csv(p, _row(success=True, harness_sha="h1", profile="default", model_resolved="claude-x"))
+        legacy = _row(success=True, harness_sha="h1", profile="default", runner_stop_reason="interrupted")
+        legacy.pop("valid")
+        report.append_csv(p, legacy)                                   # pre-`valid` row: judged by stop reason
+        rows = report.load_rows(p)
+        g = report.aggregate(rows)
+        assert len(g) == 5 and sum(x["trials"] for x in g) == 6        # 2 invalid rows left out
+        main = [x for x in g if x["harness_sha"] == "h1" and x["profile"] == "default"
+                and x["capabilities"] == "files" and not x["model_resolved"]][0]
+        assert main["trials"] == 2 and main["mean_progress"] == 0.75 and main["invalid"] == 0
+        assert {x["capabilities"] for x in g} == {"files", "files+shell"}
+        gi = report.aggregate(rows, include_invalid=True)
+        assert sum(x["trials"] for x in gi) == 8
+        main_i = [x for x in gi if x["harness_sha"] == "h1" and x["profile"] == "default"
+                  and x["capabilities"] == "files" and not x["model_resolved"]][0]
+        assert main_i["trials"] == 4 and main_i["invalid"] == 2
+        t = report.report(p)
+        assert "2 invalid trial(s)" in t and "left out" in t and "0.75" in t and "sonnet (claude-x)" in t
+        assert "INCLUDED" in report.report(p, include_invalid=True)
+
+
 def test_result_to_row():
     res = {"run_id": "x", "client": "codex", "model": "m", "success": True, "n_tool_calls": {"observe": 3, "move_to": 2},
-           "usage": {"total_tokens": 10, "cost_usd": None, "num_turns": 2},
+           "usage": {"total_tokens": 10, "cost_usd": None, "num_turns": 2}, "valid": False,
+           "invalid_reasons": ["api_error", "no_tool_calls"], "capabilities": "files+shell", "progress": 0.5,
            "integrity": {"ok": False, "flags": {"b": 1, "a": 2}}}
     row = report.result_to_row(res)
     assert row["n_server_tool_calls"] == 5 and row["total_tokens"] == 10 and row["cost_usd"] == ""
+    assert row["valid"] is False and row["invalid_reasons"] == "api_error;no_tool_calls" and row["progress"] == 0.5
+    assert row["capabilities"] == "files+shell"
     assert row["integrity_flags"] == "a:2;b:1" and row["integrity_ok"] is False and set(row) == set(report.CSV_COLUMNS)
 
 
@@ -407,8 +651,17 @@ FAKE_SERVER = textwrap.dedent('''
     import json, sys, threading, time, os
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     port = int(sys.argv[1]); run_dir = sys.argv[2]
+    token_mode = sys.argv[3] if len(sys.argv) > 3 else "env"
     os.makedirs(run_dir, exist_ok=True)
-    open(os.path.join(run_dir, "admin_token"), "w").write("tok")
+    TOKEN = None
+    tf = os.environ.get("ARC_ADMIN_TOKEN_FILE")
+    assert "ARC_ADMIN_TOKEN" not in os.environ          # the token itself never travels in the environment
+    if token_mode == "env" and tf:      # like arc.server: read the hand-over file and delete it
+        assert oct(os.stat(tf).st_mode & 0o777) == "0o600"
+        TOKEN = open(tf).read().strip(); os.unlink(tf)
+    if not TOKEN:                       # old server behaviour: own random token written to a file
+        TOKEN = "filetok"
+        open(os.path.join(run_dir, "admin_token"), "w").write(TOKEN)
     ep = {"task": "t", "seed": 0, "profile": "default", "episode_id": "e1", "started_at": "2026-12-15T10:00:00+00:00",
           "first_call_at": None, "ended_at": None, "end_reason": None, "success": False, "time_to_success_s": None,
           "first_judge_success_s": None, "n_tool_calls": {}, "n_actions": 0, "n_rejected": 0, "n_grasp_attempts": 0,
@@ -425,7 +678,8 @@ FAKE_SERVER = textwrap.dedent('''
         def do_GET(self):
             if self.path == "/health": return self._send({"ok": True, "task": "t", "episode_id": "e1"})
             if self.path == "/admin/status":
-                assert self.headers.get("X-ARC-Admin") == "tok"
+                if self.headers.get("X-ARC-Admin") != TOKEN:
+                    self.send_response(403); self.end_headers(); return
                 return self._send({"ok": True, "episode": ep})
             self._send({"ok": False})
         def do_POST(self):
@@ -439,6 +693,8 @@ FAKE_SERVER = textwrap.dedent('''
                               time_to_success_s=60.0, n_finish_attempts=1)
                 save(); return self._send({"ok": True, "text": "Judge: SUCCESS. Episode over."})
             if self.path == "/admin/shutdown":
+                if self.headers.get("X-ARC-Admin") != TOKEN:
+                    self.send_response(403); self.end_headers(); return
                 if ep["end_reason"] is None:
                     ep.update(end_reason="admin_shutdown", ended_at="2026-12-15T10:02:00+00:00")
                 save(); self._send({"ok": True})
@@ -450,17 +706,23 @@ FAKE_SERVER = textwrap.dedent('''
 FAKE_AGENT = textwrap.dedent('''
     import json, os, sys, time, urllib.request
     url, mode = sys.argv[1], sys.argv[2]
+    urlopen = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+    if len(sys.argv) > 3:
+        open(sys.argv[3], "w").write(str(os.getpid()))
     def ev(o): print(json.dumps(o), flush=True)
     ev({"type": "system", "subtype": "init", "cwd": os.getcwd(), "mcp_servers": [{"name": "robot", "status": "connected"}]})
     assert os.path.isfile("CLAUDE.md") and os.path.isfile("AGENTS.md")
-    if mode != "nofinish":
+    assert not any(k.startswith("ARC_") for k in os.environ), "ARC_* (admin token!) leaked into the agent env"
+    ev({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t0", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 30000}}]}]}})
+    if mode not in ("nofinish", "sleep"):
         req = urllib.request.Request(url + "/tool/finish", data=b"{}", method="POST")
-        urllib.request.urlopen(req).read()
+        urlopen(req).read()
     ev({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 5, "output_tokens": 2},
         "content": [{"type": "tool_use", "id": "t1", "name": "mcp__robot__finish",
                      "input": {"status": "success", "note": "done"}}]}})
     open("notes.md", "w").write("agent notes\\n")
-    if mode == "hang":
+    if mode in ("hang", "sleep"):
         time.sleep(60)
     ev({"type": "result", "subtype": "success", "num_turns": 1, "total_cost_usd": 0.01,
         "usage": {"input_tokens": 5, "output_tokens": 2}})
@@ -473,42 +735,187 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _orchestrate(mode: str, td: Path) -> dict:
+def _orchestrate(mode: str, td: Path, token_mode: str = "env") -> dict:
     (td / "fake_server.py").write_text(FAKE_SERVER)
     (td / "fake_agent.py").write_text(FAKE_AGENT)
     port = _free_port()
     cfg = run_agent.RunConfig(client="claude", model="fake", task="cube_triple/task1_single_pnp", port=port,
                               runs_dir=td / "runs", workspaces_root=td / "ws", grace_s=1.0, poll_s=0.2, quiet=True,
-                              timeout_s=30, health_timeout_s=20)
+                              timeout_s=30, health_timeout_s=20, bench_dir=td / "bench")
     return run_agent.run_one(
-        cfg, 0, _server_cmd=lambda rd: [sys.executable, str(td / "fake_server.py"), str(port), str(rd)],
+        cfg, 0, _server_cmd=lambda rd: [sys.executable, str(td / "fake_server.py"), str(port), str(rd), token_mode],
         _agent_cmd=[sys.executable, str(td / "fake_agent.py"), f"http://127.0.0.1:{port}", mode])
 
 
 def test_runner_end_to_end_with_fakes():
     with tempfile.TemporaryDirectory() as tds:
         td = Path(tds)
-        r = _orchestrate("normal", td)
+        old_proxy = {k: os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY")}
+        os.environ["http_proxy"] = os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"   # dead proxy: must be bypassed
+        try:
+            r = _orchestrate("normal", td)
+        finally:
+            for k, v in old_proxy.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         assert r["success"] is True and r["end_reason"] == "success", r
         assert r["runner_stop_reason"] == "agent_exited" and r["agent_exit_code"] == 0
         assert r["usage"]["cost_usd"] == 0.01 and r["agent_tool_calls"] == {"robot.finish": 1}
         assert r["integrity"]["ok"] is True, r["integrity"]
+        assert r["valid"] is True and r["invalid_reasons"] == [] and r["capabilities"] == "files"
+        assert r["sandbox"] == "none" and r["admin_token_via"] == "token_file" and r["agent_events_images_stripped"] == 1
+        assert r["harness_sha"] == run_agent.harness_sha("cube_triple/task1_single_pnp", "default", r["prompt"])
         rd = Path(r["run_dir"])
         for f in ("result.json", "prompt.txt", "agent_cmd.json", "mcp.json", "agent_events.jsonl", "server.log",
                   "workspace_notes.md"):
             assert (rd / f).is_file(), f
+        assert not (rd / "admin_token").exists()                     # token file consumed: nothing on disk
+        assert (td / "bench" / "tokens").is_dir() and not any((td / "bench" / "tokens").iterdir())
+        assert oct((td / "bench" / "tokens").stat().st_mode & 0o777) == "0o700"
+        assert "stripped by arc.eval" in (rd / "agent_events.jsonl").read_text()
+        ws = Path(r["workspace"])
+        assert len(ws.name) == 16 and r["run_id"] not in str(ws) and "cube" not in ws.name   # opaque workspace
+        assert json.loads((rd / "agent_cmd.json").read_text())["cwd"] == str(ws)              # mapping in run_dir
         assert json.loads((rd / "result.json").read_text())["run_id"] == r["run_id"]
         rows = report.load_rows(td / "runs" / "results.csv")
         assert len(rows) == 1 and rows[0]["success"] == "True" and rows[0]["time_to_success_s"] == "60.0"
+        assert rows[0]["valid"] == "True" and rows[0]["capabilities"] == "files"
         assert r["episode_time_s"] == 60.0
 
         r2 = _orchestrate("hang", td)                     # agent keeps running after the episode ended
         assert r2["runner_stop_reason"] == "stopped_after_episode_end" and r2["success"] is True
         assert r2["usage"]["source"] == "assistant_events"  # no result line: usage from assistant events
 
-        r3 = _orchestrate("nofinish", td)                 # agent quits without finishing
-        assert r3["success"] is False and r3["end_reason"] == "admin_shutdown"
+        r3 = _orchestrate("nofinish", td, token_mode="file")  # old server: own token in run_dir/admin_token
+        assert r3["success"] is False and r3["end_reason"] == "admin_shutdown"   # shutdown accepted with file token
+        assert r3["admin_token_via"] == "file"
+        assert not any((td / "bench" / "tokens").iterdir())         # unconsumed hand-over file removed by the runner
         assert len(report.load_rows(td / "runs" / "results.csv")) == 3
+
+
+DRIVER = textwrap.dedent('''
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, sys.argv[1])
+    from arc.eval import run_agent
+    td, port, pidfile = Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+    cfg = run_agent.RunConfig(client="claude", model="fake", task="cube_triple/task1_single_pnp", port=port,
+                              runs_dir=td / "runs", workspaces_root=td / "ws", grace_s=1.0, poll_s=0.2, quiet=True,
+                              timeout_s=60, health_timeout_s=20, bench_dir=td / "bench")
+    run_agent.install_signal_handlers()
+    try:
+        run_agent.run_one(cfg, 0,
+            _server_cmd=lambda rd: [sys.executable, str(td / "fake_server.py"), str(port), str(rd)],
+            _agent_cmd=[sys.executable, str(td / "fake_agent.py"), f"http://127.0.0.1:{port}", "sleep", pidfile])
+    except KeyboardInterrupt:
+        sys.exit(130)
+''')
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:   # zombie = dead
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def _start_driver(td: Path):
+    (td / "fake_server.py").write_text(FAKE_SERVER)
+    (td / "fake_agent.py").write_text(FAKE_AGENT)
+    (td / "driver.py").write_text(DRIVER)
+    pidfile = td / "agent.pid"
+    pidfile.unlink(missing_ok=True)
+    drv = subprocess.Popen([sys.executable, str(td / "driver.py"), str(REPO), str(td), str(_free_port()), str(pidfile)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    t0 = time.time()
+    while not (pidfile.is_file() and pidfile.read_text().strip()) and time.time() - t0 < 30:
+        time.sleep(0.1)
+    assert pidfile.is_file(), drv.stderr.read().decode() if drv.poll() is not None else "agent did not start"
+    return drv, int(pidfile.read_text())
+
+
+def test_sigterm_like_ctrl_c_and_children_die_with_runner():
+    with tempfile.TemporaryDirectory() as tds:
+        td = Path(tds)
+        drv, agent_pid = _start_driver(td)
+        time.sleep(0.5)
+        drv.send_signal(signal.SIGTERM)                       # handled like Ctrl-C
+        assert drv.wait(timeout=40) == 130
+        res = json.loads(next((td / "runs").glob("*/result.json")).read_text())
+        assert res["runner_stop_reason"] == "interrupted" and res["valid"] is False
+        assert "interrupted" in res["invalid_reasons"] and not _alive(agent_pid)
+        # SIGKILL of the runner: PR_SET_PDEATHSIG takes the agent and the server down too
+        drv2, agent_pid2 = _start_driver(td)
+        server_pids = [int(x) for x in subprocess.run(["pgrep", "-f", str(td / "fake_server.py")],
+                                                      capture_output=True, text=True).stdout.split()]
+        assert server_pids and _alive(agent_pid2)
+        drv2.kill()
+        drv2.wait(timeout=10)
+        t0 = time.time()
+        while (_alive(agent_pid2) or any(_alive(p) for p in server_pids)) and time.time() - t0 < 10:
+            time.sleep(0.1)
+        assert not _alive(agent_pid2) and not any(_alive(p) for p in server_pids)
+
+
+def _fake_bench_repo(td: Path, run_body: str) -> Path:
+    """Copy of scripts/bench_claude.sh next to a fake .venv/bin/python (bash) so the loop logic can be tested."""
+    (td / "scripts").mkdir()
+    (td / ".venv" / "bin").mkdir(parents=True)
+    (td / "scripts" / "bench_claude.sh").write_text((REPO / "scripts" / "bench_claude.sh").read_text())
+    py = td / ".venv" / "bin" / "python"
+    py.write_text("#!/usr/bin/env bash\n"
+                  'case "$3" in list-tasks) echo "t/a t/b"; exit 0;; report) echo REPORT; exit 0;; esac\n'
+                  f'echo "$@" >> "{td}/calls.txt"\n' + run_body)
+    py.chmod(0o755)
+    return td / "scripts" / "bench_claude.sh"
+
+
+def test_bench_script_stops_on_130_and_on_sigterm():
+    with tempfile.TemporaryDirectory() as tds:
+        td = Path(tds)
+        script = _fake_bench_repo(td, "exit 130\n")              # first run interrupted -> loop must stop
+        r = subprocess.run(["bash", str(script)], env={**os.environ, "MODELS": "m1 m2", "TRIALS": "1"},
+                           capture_output=True, text=True, timeout=30)
+        assert r.returncode == 130 and len((td / "calls.txt").read_text().splitlines()) == 1, r.stdout + r.stderr
+        assert "REPORT" not in r.stdout
+    with tempfile.TemporaryDirectory() as tds:
+        td = Path(tds)
+        script = _fake_bench_repo(td, f'trap \'echo TERM >> "{td}/got.txt"; exit 130\' TERM\n'
+                                      "for i in $(seq 1 300); do sleep 0.1; done\nexit 0\n")
+        p = subprocess.Popen(["bash", str(script)], env={**os.environ, "MODELS": "m1 m2", "TRIALS": "1"},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        t0 = time.time()
+        while not (td / "calls.txt").is_file() and time.time() - t0 < 10:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=10) == 130
+        assert (td / "got.txt").read_text().strip() == "TERM"          # forwarded to the runner
+        assert len((td / "calls.txt").read_text().splitlines()) == 1    # no further runs
+
+
+def test_dry_run_shows_real_binary():
+    with tempfile.TemporaryDirectory() as td:
+        fake = Path(td) / "my-codex"
+        fake.write_text("#!/bin/sh\n")
+        old = os.environ.get("ARC_CODEX_BIN")
+        os.environ["ARC_CODEX_BIN"] = str(fake)
+        try:
+            cfg = run_agent.RunConfig(client="codex", model="gpt-6-luna", task="cube_triple/task1_single_pnp",
+                                      dry_run=True, quiet=True, runs_dir=Path(td) / "runs", workspaces_root=Path(td))
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                out = run_agent.run_one(cfg, 0)
+        finally:
+            os.environ.pop("ARC_CODEX_BIN") if old is None else os.environ.__setitem__("ARC_CODEX_BIN", old)
+        assert out["agent_binary"] == str(fake) and out["agent_cmd"][0] == str(fake)
+        assert "--disable" in out["agent_cmd"] and out["capabilities"] == "files+shell"
+        assert out["agent_env_set"]["HOME"].endswith("codex_user_home")
+        assert not (Path(td) / "runs").exists()                          # nothing launched / written
 
 
 if __name__ == "__main__":

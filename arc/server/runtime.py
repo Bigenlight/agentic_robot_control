@@ -8,6 +8,7 @@ to it through a few thread-safe methods:
     render(snap, ...)   RGB (+ depth) images of a snapshot, rendered by the single render-worker thread
     submit(plan)        hand a MotionPlan to the executor; returns a handle with .wait(timeout)
     judge_now()         privileged judge on the live state
+    wait_settled(...)   block until given joints move slower than a threshold (bounded by sim time)
     reset(seed)         task.reset + settle steps, fresh executor
     request_stop()      make run() return
 
@@ -229,6 +230,34 @@ class SimRuntime:
         if not self._running:
             return not self.busy()
         return self._idle.wait(timeout)
+
+    def wait_settled(self, dof_adr, speed_tol: float, max_sim_s: float, *, n_ticks: int = 3,
+                     poll_s: float = 0.004) -> tuple[bool, float]:
+        """Block until every dof in `dof_adr` moves slower than `speed_tol` on `n_ticks` consecutive control
+        ticks, or until `max_sim_s` of simulated time passed (wall-clock guard 3x + 2 s, in case physics
+        stalls). Returns (settled, max |qvel| of the last sample). Without a running physics loop it only
+        samples the current state once."""
+        adr = np.asarray(dof_adr, dtype=int)
+
+        def sample() -> tuple[float, float]:
+            with self.locked():
+                return float(self.data.time), float(np.max(np.abs(self.data.qvel[adr]))) if adr.size else 0.0
+
+        t0, v = sample()
+        if not self._running or max_sim_s <= 0:
+            return v < speed_tol, v
+        wall_end = time.monotonic() + 3.0 * max_sim_s + 2.0
+        last_t, count = t0, (1 if v < speed_tol else 0)
+        while count < n_ticks:
+            if last_t - t0 >= max_sim_s or time.monotonic() > wall_end or not self._running:
+                return False, v
+            time.sleep(poll_s)
+            t, v = sample()
+            if t == last_t:
+                continue
+            last_t = t
+            count = count + 1 if v < speed_tol else 0
+        return True, v
 
     def render(self, data: mujoco.MjData, cameras: list[str], width: int, height: int, *, depth: bool = True):
         return self.renderer.render(data, cameras, width, height, depth=depth)

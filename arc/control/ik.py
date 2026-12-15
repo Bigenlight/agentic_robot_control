@@ -10,10 +10,24 @@ Targets are expressed in the ROBOT BASE FRAME (``RobotSpec.base_body``), orienta
 
     e   = [p_target - p_tcp ; rotvec(R_target R_tcp^T)]          (world frame, 6-vector)
     dq  = J^T (J J^T + lambda^2 I)^-1 e                          (damped least squares)
-    dq += (I - J^+ J) k_null (q_posture - q)                     (posture bias, redundant arms only)
+    dq += N k_null g(q)                                          (posture bias, redundant arms only)
     joints already at a limit and pushed further out are frozen (their Jacobian column is zeroed)
     dq  is scaled so that max |dq_i| <= max_step                 (per-iteration increment cap)
     q   = clip(q + dq, joint limits)
+
+N is the exact nullspace projector of J (from its SVD) and g(q) the secondary objective: a weighted pull
+towards the posture q_posture (``RobotSpec.ik_nullspace_qpos``, default home) plus a push away from joint
+limits inside ``limit_margin`` (for the joints with a non-zero posture weight). The LAST arm joint (flange
+rotation, fixed by the requested yaw of a top-down grasp) has weight 0 by default: otherwise the pull would
+trade wrist rotation for an elbow/shoulder self-motion that turns the hand (the Panda drift joint1 ~ 2,
+joint3 ~ -1.6 seen in review).
+
+Posture refinement: once the task tolerance is met, a redundant arm keeps iterating PURELY in the
+nullspace (+ the task correction J^+ e) to move towards the posture, accepting a step only while the
+task stays within tolerance. The total joint motion spent on this per solve is capped by
+``posture_budget`` [rad, max-abs norm], so per-tick path tracking can drift back to the posture slowly
+(e.g. 0.5 rad/s) while one-shot solves converge fully. Without it the min-norm DLS solution is not cyclic:
+the redundant joints drift a little on every pick/place cycle and later in-bounds targets get rejected.
 
 If the warm start does not converge the solver restarts from the home posture (and a few deterministic
 perturbations of it) and returns the best result.
@@ -66,6 +80,12 @@ class IKSolver:
         damping: float = 1e-2,
         max_step: float = 0.2,
         nullspace_gain: float = 0.05,
+        posture_gain: float = 0.5,
+        posture_budget: float = 1.0,
+        posture_iters: int = 30,
+        posture_weights: np.ndarray | list[float] | None = None,
+        limit_margin: float = 0.25,
+        limit_gain: float = 2.0,
     ) -> None:
         """
         Args:
@@ -73,7 +93,16 @@ class IKSolver:
             robot: robot description with full (prefixed) names valid in ``model``.
             damping: DLS damping lambda (in the units of the 6-D error, m and rad).
             max_step: cap on the largest joint increment per iteration [rad].
-            nullspace_gain: gain of the posture bias projected into the Jacobian nullspace.
+            nullspace_gain: gain of the posture bias (nullspace-projected) while converging on the task.
+            posture_gain: gain of the nullspace steps of the posture refinement after convergence.
+            posture_budget: default cap [rad, max-abs] on the joint motion spent on posture refinement
+                per solve (``solve(..., posture_budget=...)`` overrides it; 0 disables the refinement).
+            posture_iters: max refinement iterations per solve.
+            posture_weights: (n_arm,) weights of the posture pull; default 1 for every joint except the
+                last (0) on redundant arms.
+            limit_margin: joints closer than this to a limit [rad] are pushed away (nullspace only; only
+                joints with a non-zero posture weight).
+            limit_gain: strength of that push relative to the posture pull.
         """
         self.model = model
         self.robot = robot
@@ -102,6 +131,18 @@ class IKSolver:
         self.damping = float(damping)
         self.max_step = float(max_step)
         self.nullspace_gain = float(nullspace_gain)
+        self.posture_gain = float(posture_gain)
+        self.posture_budget = float(posture_budget)
+        self.posture_iters = int(posture_iters)
+        if posture_weights is None:
+            w = np.ones(self.n)
+            if self.n > 6:
+                w[-1] = 0.0
+        else:
+            w = np.asarray(posture_weights, dtype=float).reshape(self.n)
+        self.posture_weights = w
+        self.limit_margin = float(limit_margin)
+        self.limit_gain = float(limit_gain)
 
         self._jacp = np.zeros((3, model.nv))
         self._jacr = np.zeros((3, model.nv))
@@ -153,6 +194,7 @@ class IKSolver:
         max_iters: int = 200,
         restarts: int = 2,
         data_ref: mujoco.MjData | None = None,
+        posture_budget: float | None = None,
     ) -> IKResult:
         """Solve for arm angles that put the TCP at the given base-frame pose.
 
@@ -165,6 +207,9 @@ class IKSolver:
             restarts: extra attempts if the warm start fails: first from the home posture, then from
                 deterministic perturbations of it. 0 = warm start only (use for path tracking).
             data_ref: if given, ``sync(data_ref)`` first (copies the live qpos into the scratch data).
+            posture_budget: cap [rad, max-abs] on the nullspace posture refinement after convergence
+                (redundant arms only); None = the solver default, 0 = off. Use a small value per control
+                tick for path tracking (slow drift back to the posture), the default for one-shot solves.
 
         Returns:
             IKResult; ``ok`` tells whether both tolerances were met. On failure ``q`` is the best attempt.
@@ -189,10 +234,11 @@ class IKSolver:
             for _ in range(restarts - 1):
                 seeds.append(self.clip(self.home + rng.uniform(-0.5, 0.5, self.n)))
 
+        budget = self.posture_budget if posture_budget is None else float(posture_budget)
         best: IKResult | None = None
         total_iters = 0
         for seed in seeds:
-            res = self._solve_from(seed, p_w, R_w, pos_tol, rot_tol, max_iters)
+            res = self._solve_from(seed, p_w, R_w, pos_tol, rot_tol, max_iters, budget)
             total_iters += res.iters
             if best is None or _cost(res) < _cost(best):
                 best = res
@@ -210,6 +256,7 @@ class IKSolver:
         pos_tol: float,
         rot_tol: float,
         max_iters: int,
+        posture_budget: float = 0.0,
     ) -> IKResult:
         m, d = self.model, self._data
         n = self.n
@@ -231,6 +278,9 @@ class IKSolver:
             if cost < best_cost:
                 best_q, best_cost, best_errs = q.copy(), cost, (perr, rerr)
             if perr <= pos_tol and rerr <= rot_tol:
+                if redundant and posture_budget > 0.0 and self.posture_iters > 0:
+                    q, perr, rerr, n_ref = self._refine_posture(q, p_w, R_w, pos_tol, rot_tol, posture_budget)
+                    it += n_ref
                 return IKResult(q=q.copy(), ok=True, pos_err=perr, rot_err=rerr, iters=it)
 
             mujoco.mj_jacSite(m, d, self._jacp, self._jacr, self._site)
@@ -269,8 +319,82 @@ class IKSolver:
         J_pinv = J.T @ np.linalg.inv(A)  # (n, 6) damped pseudo-inverse
         dq = J_pinv @ e
         if redundant and self.nullspace_gain > 0.0:
-            dq += (eye_n - J_pinv @ J) @ (self.nullspace_gain * (self.posture - q))
+            dq += _null_projector(J) @ (self.nullspace_gain * self._secondary(q))
         return dq
+
+    # ------------------------------------------------------------------ posture (nullspace)
+    def _secondary(self, q: np.ndarray) -> np.ndarray:
+        """Gradient of the secondary objective: weighted pull to the posture + push away from close limits."""
+        g = self.posture_weights * (self.posture - q)
+        if self.limit_margin > 0.0 and self.limit_gain > 0.0:
+            lo_gap = q - self.lower           # +inf for unlimited joints
+            hi_gap = self.upper - q
+            push = np.where(lo_gap < self.limit_margin, self.limit_margin - lo_gap, 0.0)
+            push -= np.where(hi_gap < self.limit_margin, self.limit_margin - hi_gap, 0.0)
+            g = g + self.limit_gain * np.where(self.posture_weights > 0.0, push, 0.0)
+        return g
+
+    def _refine_posture(
+        self,
+        q: np.ndarray,
+        p_w: np.ndarray,
+        R_w: np.ndarray,
+        pos_tol: float,
+        rot_tol: float,
+        budget: float,
+    ) -> tuple[np.ndarray, float, float, int]:
+        """Nullspace steps towards the posture after convergence; every accepted step keeps the task error
+        within tolerance and the summed max-abs step stays <= budget. Returns (q, pos_err, rot_err, iters)."""
+        m, d = self.model, self._data
+        lam2 = self.damping**2
+        self._fk(q)
+        e_p = p_w - d.site_xpos[self._site]
+        e_r = rotation_error_vec(R_w, d.site_xmat[self._site].reshape(3, 3))
+        perr, rerr = float(np.linalg.norm(e_p)), float(np.linalg.norm(e_r))
+        it = 0
+        for it in range(1, self.posture_iters + 1):
+            if budget <= 1e-7:
+                break
+            mujoco.mj_jacSite(m, d, self._jacp, self._jacr, self._site)
+            J = np.vstack((self._jacp[:, self._dadr], self._jacr[:, self._dadr]))
+            dn = _null_projector(J) @ (self.posture_gain * self._secondary(q))
+            step = float(np.max(np.abs(dn)))
+            if step < 1e-6:
+                break
+            cap = min(budget, self.max_step)
+            if step > cap:
+                dn *= cap / step
+                step = cap
+            e = np.concatenate((e_p, e_r))
+            dq = J.T @ np.linalg.solve(J @ J.T + lam2 * np.eye(6), e) + dn
+            q_new = np.clip(q + dq, self.lower, self.upper)
+            self._fk(q_new)
+            e_p2 = p_w - d.site_xpos[self._site]
+            e_r2 = rotation_error_vec(R_w, d.site_xmat[self._site].reshape(3, 3))
+            p2, r2 = float(np.linalg.norm(e_p2)), float(np.linalg.norm(e_r2))
+            if p2 > pos_tol or r2 > rot_tol:
+                if step <= 1e-4:
+                    break
+                budget = step * 0.25        # retry once with a smaller step from the last accepted q
+                self._fk(q)
+                continue
+            q, e_p, e_r, perr, rerr = q_new, e_p2, e_r2, p2, r2
+            budget -= step
+        self._fk(q)
+        return q, perr, rerr, it
+
+
+def _null_projector(J: np.ndarray) -> np.ndarray:
+    """Orthogonal projector onto the nullspace of J (rank from the SVD; near-singular directions count as
+    null). Zero matrix when J has full column rank."""
+    n = J.shape[1]
+    _, S, Vt = np.linalg.svd(J, full_matrices=True)
+    tol = max(1e-3 * (float(S[0]) if S.size else 0.0), 1e-9)
+    rank = int(np.sum(S > tol))
+    if rank >= n:
+        return np.zeros((n, n))
+    V0 = Vt[rank:].T
+    return V0 @ V0.T
 
 
 def _cost(r: IKResult) -> float:

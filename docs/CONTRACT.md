@@ -1,4 +1,4 @@
-# ARC (Agentic Robot Control) — interface contract v1
+# ARC (Agentic Robot Control) — interface contract v1.1 (after review round 1, see docs/review/round1.md)
 
 This file is the single source of truth for how the pieces fit. Builders own disjoint files (section 2);
 anything shared is defined here or in the lead-owned files `arc/robots/base.py`, `arc/scenes/base.py`,
@@ -70,7 +70,9 @@ at import time of their module. Task names:
   tasks, the first being a simple pick-and-place (e.g. `tabletop/apple_in_bowl`).
 - `cube_triple/task1_single_pnp` … `cube_triple/task5_stack` (OGBench cube-triple restored, UR5e + 2F-85,
   three 4 cm cubes red/blue/orange, translucent same-colour goal ghosts visible in images; judge = OGBench
-  criterion: every cube within 0.04 m of its own goal). Instruction phrased visually (e.g. "Move each
+  criterion (every cube within 0.04 m of its own goal) PLUS released (no robot contact) and at rest
+  (|v| < 0.05 m/s, |w| < 0.5 rad/s); the raw OGBench verdict is kept in `details["ogbench_success"]`;
+  ghosts are hidden from the depth probe via `Task.depth_hidden_geomgroups()`). Instruction phrased visually (e.g. "Move each
   coloured cube onto the translucent ghost cube of the same colour.").
 Each scene provides cameras with labels `front`, `top`, `side` (optional), `wrist`; images up to 1280x960
 must render (`offwidth/offheight`). Collision-only geoms must not be visible to the agent cameras.
@@ -155,10 +157,20 @@ python -m arc.server --task cube_triple/task2_triple_pnp --seed 0 --profile defa
 | `go_home` | `note` | joint-space move to home pose, gripper unchanged | yes |
 | `finish` | `status: "success"\|"give_up", note` | submit claim; judge decides (section 6.4) | no |
 
-Validation for motion tools, in order, each rejection explained in one line: episode over → budget →
-target inside `workspace_bounds()` → `|target - measured TCP| <= max_translation_m` → `|Δyaw| <=
-max_rotation_rad` → IK feasible along the path. `note` is required (≥ 3 chars): one sentence on what the
-agent sees and why it moves (Robocurve/Astranomy practice; logged in the trace).
+Validation for motion tools, in order, each rejection explained in one line and ending "The robot did not
+move. No action was used.": episode over → one motion per turn (a motion/gripper/go_home/finish arriving
+< `min_think_s` after the previous such reply, or while it still runs, is refused; observe/probe/get_task_info
+are never limited) → action budget → arguments → target inside `workspace_bounds()` → distance: with
+`too_far: clamp` (default) a target farther than `max_translation_m` is NOT rejected: the TCP moves exactly
+`max_translation_m` along the line and the reply says `PARTIAL: ... R m remain` (a gripper command given with it
+is skipped); with `too_far: reject` (strict) it is rejected → yaw: candidates = requested yaw mod pi within
+`max_rotation_rad`, the host keeps the one whose wrist joint ends nearest its home angle (reported if it differs
+from the request) → IK feasible along the path (rejections always suggest `go_home` / the other rotation
+direction). `note` is required (≥ 3 chars) on every action and on finish.
+After a motion the host waits until arm joint speeds < `settle_joint_speed` (cap `settle_max_s`) before
+measuring. A `gripper` argument runs after the arm motion, also after a guarded contact stop or a BLOCKED stop
+(arm held where it is); it is skipped only after PARTIAL/aborted moves. Tactile text never says left/right:
+`one finger touching` / `both fingers touching` / `palm touching` / `something is held between the fingers`.
 
 State text (returned by observe and every action; same format everywhere):
 ```
@@ -176,16 +188,23 @@ coordinate labels at the borders, a `+` at the projected TCP (if `mark_tcp`), an
 
 ### 6.4 Episode, judge, finish, metrics
 - Episode clock starts at the FIRST agent tool call. Ends on: successful finish, `give_up`, finish attempts
-  exhausted, `max_actions`, `max_wall_time_s`, or admin reset/shutdown. Afterwards every tool returns
-  `ok=false` "Episode is over (<reason>). Stop now." so agents terminate.
+  exhausted, `max_wall_time_s`, a failed finish after the action budget is used up (`max_actions`; the last
+  action does NOT end the episode — observe/probe/finish stay available), or admin reset/shutdown. Afterwards
+  every tool returns `ok=false` "Episode is over (<reason>). Stop now." so agents terminate.
 - `finish(status="success")`: wait until the arm is idle, run the judge. `finish_feedback=binary`: on
   failure reply "Judge: the task is NOT complete yet. Finish attempts left: N. Keep working." (no
-  details); on success "Judge: SUCCESS. Episode over." `give_up` ends the episode as failure.
+  details); on success "Judge: SUCCESS. Episode over. Stop now." `give_up` ends the episode as failure.
+- NO judge-derived data reaches disk while the episode runs (the agent might find files): judge snapshots stay in
+  memory and are written to `<run_dir>/judge_trace.jsonl` at episode end; `episode.json` keeps
+  `first_judge_success_s` and `judge_final` null until the end. `/admin/status` (token) shows them live.
 - `<run_dir>/trace.jsonl`: one row per tool call `{i, tool, args, ok, text, images:[paths], t_wall,
-  t_rel_s, t_sim, judge: {success, progress}}` (judge snapshot is privileged — never returned to the agent).
+  t_rel_s, t_sim}`.
 - `<run_dir>/episode.json` (rewritten after every call): `{task, seed, profile, episode_id, started_at,
   first_call_at, ended_at, end_reason, success, time_to_success_s, first_judge_success_s, n_tool_calls:
-  {tool: n}, n_actions, n_rejected, n_grasp_attempts, n_finish_attempts, n_guarded_stops, judge_final}`.
+  {tool: n}, n_actions, n_rejected, n_batched_rejected, n_partial_moves, n_grasp_attempts, n_finish_attempts,
+  n_guarded_stops, judge_final}`.
+- Admin token: the eval runner writes it to a private file and passes `ARC_ADMIN_TOKEN_FILE` (the server reads and
+  deletes it); `ARC_ADMIN_TOKEN` env also works; manual runs without either write `<run_dir>/admin_token`.
 
 ## 7. Agent I/O (W5)
 
@@ -233,3 +252,23 @@ class SimClient:
   tokens, cost if available, exit code, integrity flags such as reads outside the workspace) → append a row
   to `runs/results.csv`. `python -m arc.eval report` prints a per-(client, model, task) table.
 - `scripts/setup_bench_homes.sh` prepares `.bench/claude_home` and `.bench/codex_home`.
+
+### 8.1 Changes after review round 1
+- Workspace names are opaque random hex (`~/.cache/agentic_robot_control/workspaces/<hex>/`); the mapping to the
+  run lives only in `<run_dir>`.
+- Admin token: generated by the runner, kept in memory, handed over via `ARC_ADMIN_TOKEN_FILE` (0600 file in
+  `.bench/tokens/`, deleted by the server on read).
+- Codex isolation: `CODEX_HOME=.bench/codex_home` AND an empty `HOME=.bench/codex_user_home`; flags
+  `--disable apps --disable plugins --disable image_generation -c agents.enabled=false
+  -c skills.bundled.enabled=false -c web_search="disabled"`; a preflight (`codex debug prompt-input`, no API call)
+  refuses to launch if user skills, connectors, sub-agent tools or outside AGENTS.md are visible
+  (`python -m arc.eval preflight --model <slug>`). `--codex-sandbox bypass|workspace-write` (bwrap sandbox does not
+  work on this host: AppArmor restricts unprivileged user namespaces → default bypass).
+- Claude env: inherited `CLAUDE*`/`ARC_*`/`CODEX_*`/`ANTHROPIC_MODEL*` stripped. `--allow-bash` gives Claude a shell
+  for parity with Codex; `capabilities` column = `files` | `files+shell`; `n_shell_commands` counted.
+- Integrity: any sub-agent activity (Claude Agent/Task, Codex collab tools / extra threads) is a hard violation.
+- Validity: `valid` + `invalid_reasons` (interrupted, server_died, api_error, no_tool_calls); the report hides invalid
+  rows by default (`--include-invalid`). Report groups by client, model, model_resolved, effort, capabilities,
+  profile, harness_sha, task. `harness_sha` hashes everything agent-visible (`harness_parts` breakdown).
+- Process hygiene: SIGTERM/SIGHUP = Ctrl-C (exit 130, partial result marked interrupted); children get
+  `PR_SET_PDEATHSIG`; bench scripts stop on 130. Base64 images are stripped from `agent_events.jsonl`.

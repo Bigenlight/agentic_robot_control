@@ -5,6 +5,9 @@ Scenes are composed here with mujoco.MjSpec directly from the upstream robot des
       the world (exercises the base-frame conversion), table top at base z = 0, one free 4 cm cube.
   (b) UR5e + Robotiq 2F-85 (OGBench descriptions, gripper attached at the UR5e attachment_site), OGBench
       layout: base at the world origin, floor plane at z = 0, one free 4 cm cube.
+The review-round-1 regression tests (blocked moves, servo chatter / settling, wrist end stop, random agent-like
+pick/place cycles) also run on the REAL scenes from arc.scenes.registry (tabletop/apple_in_bowl with the Panda,
+cube_triple/task2_triple_pnp with the UR5e).
 
 Run: MUJOCO_GL=egl .venv/bin/python tests/test_control.py   (prints measured numbers)
 """
@@ -499,7 +502,7 @@ def test_scripted_pick():
         tact = contacts.gripper_contacts(model, data, robot)
         log["tactile_after_close"] = tact
         log["opening_mm"] = round(1e3 * robot.gripper_opening(model, data), 1)
-        assert tact["holding"], (name, tact)
+        assert tact["holding"] and tact["n_fingers"] == 2, (name, tact)
         o = move(model, data, robot, ik, ex, [c0[0], c0[1], c0[2] + 0.105], yaw)
         assert o.status == "done"
         run_idle(model, data, ex, 0.5)
@@ -585,6 +588,367 @@ def test_large_yaw_and_symmetric_gripper():
                     assert reason.startswith("ok (used the equivalent"), reason
                     assert steps.sum() < 0.5
     RESULTS.setdefault("api", {})["joint_travel_large_yaw"] = out
+
+
+# ------------------------------------------------------------------------------- review round 1 regressions
+def test_blocked_move_holds_measured():
+    """R1-2: a non-guarded move that cannot reach its target (closed fingers pushed into a cube) ends "blocked";
+    the arm then holds its MEASURED configuration (no pressing while the agent thinks) and the next plan starts
+    without a jolt (velocity feed-forward from the plan's own q_start)."""
+    for name, model, robot in scenes():
+        data = reset_home(model, robot, cube_base_xy=(0.45, 0.0))
+        ik = IKSolver(model, robot)
+        ex = MotionExecutor(model, robot, CONTROL_DT)
+        ex.hold_current(data)
+        grip(model, data, robot, ex, "close")
+        o = move(model, data, robot, ik, ex, [0.45, 0.0, 0.12])
+        assert o.status == "done" and o.tcp_err_m < 5e-4, (name, o)
+        cube_body = model.body("cube").id
+        o = move(model, data, robot, ik, ex, [0.45, 0.0, 0.0])          # 2 cm into the cube, not guarded
+        assert o.status == "blocked" and o.tcp_err_m > 5e-3, (name, o)
+        q_meas = arm_qpos(model, data, robot)
+        assert np.max(np.abs(ex.targets()[0] - q_meas)) < 1e-3          # holds where the arm is
+        run_idle(model, data, ex, 1.0)                                  # "agent thinking"
+        f, push = np.zeros(6), 0.0
+        for i in range(data.ncon):
+            c = data.contact[i]
+            b = {int(model.geom_bodyid[c.geom1]), int(model.geom_bodyid[c.geom2])}
+            if cube_body in b and int(model.body_weldid[(b - {cube_body}).pop()]) == 0:   # cube vs table/floor
+                mujoco.mj_contactForce(model, data, i, f)
+                push += f[0]
+        weight = float(model.body_subtreemass[cube_body]) * 9.81
+        cube_z = float(cube_pos_base(model, data, robot)[2])
+        # next plan: lift 3 cm; the first tick must not jump (old code: 10 mm from a stale held target)
+        p0, _ = robot.tcp_pose_base(model, data)
+        c0 = cube_pos_base(model, data, robot)
+        plan, reason = plan_cartesian(model, robot, ik, data, p0 + [0.0, 0.0, 0.03], topdown_quat(robot, 0.0),
+                                      speed_mps=SPEED, control_dt=CONTROL_DT, max_duration_s=MAX_DUR,
+                                      settle_ticks=SETTLE)
+        assert plan is not None and plan.q_start is not None, reason
+        h = ex.submit(plan)
+        ex.tick(data)
+        mujoco.mj_step(model, data, nstep=N_SUB)
+        first_tick_mm = 1e3 * float(np.linalg.norm(robot.tcp_pose_base(model, data)[0] - p0))
+        while not h.done():
+            ex.tick(data)
+            mujoco.mj_step(model, data, nstep=N_SUB)
+        cube_shift_mm = 1e3 * float(np.linalg.norm(cube_pos_base(model, data, robot) - c0))
+        RESULTS.setdefault(name, {})["blocked"] = dict(
+            tcp_err_mm=round(1e3 * o.tcp_err_m, 1), press_after_1s_N=round(push, 2), cube_weight_N=round(weight, 2),
+            cube_z_mm=round(1e3 * cube_z, 2), next_plan_first_tick_mm=round(first_tick_mm, 2),
+            cube_shift_on_lift_mm=round(cube_shift_mm, 2))
+        assert push < weight + 2.0, (name, push, weight)                # old: 364 N on the UR5e
+        assert abs(cube_z - CUBE_HALF) < 1e-3, (name, cube_z)           # old: cube sunk 8 mm
+        assert first_tick_mm < 1.0, (name, first_tick_mm)
+        assert h.outcome.status == "done" and cube_shift_mm < 2.0, (name, h.outcome, cube_shift_mm)
+
+
+def test_velocity_ff_starts_from_plan_q_start():
+    """The first tick's planned velocity is (arm_q[0] - q_start) / dt, never derived from a stale held target."""
+    model, robot = build_panda_scene()
+    data = reset_home(model, robot)
+    ex = MotionExecutor(model, robot, CONTROL_DT)
+    ex.hold_current(data)
+    q0 = arm_qpos(model, data, robot)
+    ex._hold_q = q0 + 0.05                       # pretend a stale target is held
+    jp = plan_joint(q0, q0 + 0.2, max_joint_speed=1.0, control_dt=CONTROL_DT, settle_ticks=0)
+    assert np.allclose(jp.q_start, q0)
+    ex.submit(jp)
+    ex.tick(data)
+    assert np.allclose(ex._hold_v, (jp.arm_q[0] - q0) / CONTROL_DT)
+    # a plan without q_start uses the configuration measured when it starts
+    jp2 = MotionPlan(arm_q=jp.arm_q.copy(), gripper_ctrl=None)
+    ex.abort_all()
+    ex.tick(data)
+    ex._hold_q = q0 + 0.05
+    ex.submit(jp2)
+    ex.tick(data)
+    assert np.allclose(ex._hold_v, (jp.arm_q[0] - arm_qpos(model, data, robot)) / CONTROL_DT, atol=1e-6)
+
+
+def test_tactile_holding_needs_movable_body():
+    """R1-4/R1-5: open fingertips pressed on the table (a body welded to the world) are not "holding"; the
+    finger count n_fingers is reported instead of relying on left/right."""
+    for name, model, robot in scenes():
+        data = reset_home(model, robot, cube_base_xy=(0.3, 0.35))     # cube out of the way
+        ik = IKSolver(model, robot)
+        ex = MotionExecutor(model, robot, CONTROL_DT)
+        ex.hold_current(data)
+        assert move(model, data, robot, ik, ex, [0.45, -0.1, 0.10]).status == "done"
+        # open fingertips pushed onto the table; check the tactile summary on every tick of the descent
+        plan, reason = plan_cartesian(model, robot, ik, data, np.array([0.45, -0.1, -0.006]), topdown_quat(robot, 0.0),
+                                      speed_mps=SPEED, control_dt=CONTROL_DT, max_duration_s=MAX_DUR,
+                                      settle_ticks=SETTLE)
+        assert plan is not None, reason
+        h = ex.submit(plan)
+        both = 0
+        while not h.done():
+            ex.tick(data)
+            mujoco.mj_step(model, data, nstep=N_SUB)
+            tact = contacts.gripper_contacts(model, data, robot)
+            assert tact["n_fingers"] == int(tact["left_finger"]) + int(tact["right_finger"])
+            assert not tact["holding"], (name, tact)                    # the table is not "held"
+            if tact["n_fingers"] == 2:
+                both += 1
+                assert not contacts.held_bodies(model, data, robot)
+                assert not any(k[0] == "held" for k in contacts.contact_baseline(model, data, robot))
+        RESULTS.setdefault(name, {})["tactile_on_table"] = dict(status=h.outcome.status, ticks_both_fingers=both)
+        assert both > 0, (name, h.outcome)
+        assert contacts.is_movable(model, model.body("cube").id) and not contacts.is_movable(model, 0)
+
+
+# ---- real scenes (arc.scenes.registry)
+REAL_TASKS = {"panda": "tabletop/apple_in_bowl", "ur5e_2f85": "cube_triple/task2_triple_pnp"}
+MAX_TRANSLATION = 0.15      # default harness profile limits (per motion call)
+MAX_ROTATION = 1.6
+SETTLE_SPEED = 0.02         # rad/s, profile settle_joint_speed
+
+
+class RealScene:
+    """A real task scene driven like the server does it (executor ticks at 50 Hz, physics in between)."""
+
+    def __init__(self, robot_name: str, seed: int = 0):
+        from arc.scenes.registry import make_task
+        self.task = make_task(REAL_TASKS[robot_name])
+        self.model = self.task.build_model()
+        self.data = mujoco.MjData(self.model)
+        self.robot = self.task.robot()
+        self.task.reset(self.model, self.data, np.random.default_rng(seed))
+        self.n_sub = max(1, int(round(CONTROL_DT / self.model.opt.timestep)))
+        self.ex = MotionExecutor(self.model, self.robot, CONTROL_DT)
+        self.ex.reset(self.data)
+        self.ik = IKSolver(self.model, self.robot)
+        self.ids = self.robot.ids(self.model)
+        lo, hi = self.task.workspace_bounds()
+        self.lo, self.hi = np.asarray(lo, float), np.asarray(hi, float)
+        self.idle(-(-int(self.task.settle_steps()) // self.n_sub) * CONTROL_DT)
+        # wrist sign d(q_last)/d(yaw) for the yaw policy below
+        q_home = np.asarray(self.robot.home_qpos, float)
+        r0 = self.ik.solve(q_home, [0.4, 0.0, 0.2], topdown_quat(self.robot, 0.0), data_ref=self.data)
+        r1 = self.ik.solve(r0.q, [0.4, 0.0, 0.2], topdown_quat(self.robot, 0.2))
+        self.wrist_sign = float(np.sign(r1.q[-1] - r0.q[-1]))
+
+    def tick(self):
+        self.ex.tick(self.data)
+        mujoco.mj_step(self.model, self.data, nstep=self.n_sub)
+
+    def idle(self, seconds: float):
+        for _ in range(int(round(seconds / CONTROL_DT))):
+            self.tick()
+
+    def q(self) -> np.ndarray:
+        return self.data.qpos[self.ids["arm_qpos_adr"]].copy()
+
+    def tcp(self) -> tuple[np.ndarray, float]:
+        p, R = self.robot.tcp_pose_base(self.model, self.data)
+        return p, float(yaw_of_tcp(self.robot, R))
+
+    def joint_speed(self) -> float:
+        return float(np.max(np.abs(self.data.qvel[self.ids["arm_dof_adr"]])))
+
+    def run(self, plan: MotionPlan):
+        h = self.ex.submit(plan)
+        for _ in range(int(20.0 / CONTROL_DT)):
+            self.tick()
+            if h.done():
+                return h.outcome
+        raise AssertionError("plan did not finish")
+
+    def wait_settled(self, max_s: float = 1.0) -> float:
+        """Server-like settle wait: idle until all arm joint speeds < SETTLE_SPEED. Returns the time waited."""
+        t = 0.0
+        while self.joint_speed() >= SETTLE_SPEED and t < max_s:
+            self.tick()
+            t += CONTROL_DT
+        return t
+
+    def pick_yaw(self, yaw_req: float, target=None) -> float:
+        """Agent+host-like yaw choice: the equivalent (mod pi) of yaw_req whose IK solution at the target keeps
+        the wrist joint >= 0.3 rad inside its range, closest to the current yaw (fallback: closest yaw)."""
+        p, yaw = self.tcp()
+        target = p if target is None else np.asarray(target, float)
+        lo, hi = self.ik.lower[-1], self.ik.upper[-1]
+        best = None
+        for k in range(-3, 4):
+            yc = yaw_req + k * np.pi
+            if abs(yc - yaw) > 2 * MAX_ROTATION:
+                continue
+            r = self.ik.solve(self.q(), target, topdown_quat(self.robot, yc), restarts=0, max_iters=100,
+                              data_ref=self.data)
+            if r.ok and lo + 0.3 <= r.q[-1] <= hi - 0.3 and (best is None or abs(yc - yaw) < abs(best - yaw)):
+                best = yc
+        return float(yaw_req + np.pi * round((yaw - yaw_req) / np.pi)) if best is None else float(best)
+
+    def plan_move(self, target, yaw_t: float, guarded: bool = False):
+        """Plan like the server: symmetric gripper allowed unless the flipped yaw breaks the rotation cap."""
+        _, yaw = self.tcp()
+        kw = dict(speed_mps=SPEED, control_dt=CONTROL_DT, max_duration_s=MAX_DUR, settle_ticks=SETTLE,
+                  guarded=guarded)
+        quat = topdown_quat(self.robot, yaw_t)
+        plan, reason = plan_cartesian(self.model, self.robot, self.ik, self.data, np.asarray(target, float), quat,
+                                      symmetric_gripper=True, **kw)
+        if plan is not None and reason.startswith("ok (used") and \
+                abs(np.angle(np.exp(1j * (yaw_t + np.pi - yaw)))) > MAX_ROTATION:
+            plan, reason = plan_cartesian(self.model, self.robot, self.ik, self.data, np.asarray(target, float),
+                                          quat, symmetric_gripper=False, **kw)
+        return plan, reason
+
+
+def test_real_scene_settle_and_accuracy():
+    """R2-M4 / R1-6 on the real scenes: after every move (incl. large wrist rotations) the arm joints are below
+    0.02 rad/s within 0.5 s, the measured TCP is within 0.5 mm of the target, and it drifts < 1 mm over the
+    next 1.5 s of idling (old Panda code: joint7 chattered at 0.11 rad/s for ever, joint1/joint3 kept a
+    0.04 rad / 2 mm offset after a pi/2 wrist turn, final IK tolerance 1 mm)."""
+    for name in REAL_TASKS:
+        sc = RealScene(name)
+        c = np.array([0.45, 0.0, 0.15])
+        moves = [(c, 0.0), (c, -0.8), (c - [0, 0, 0.10], -0.8), (c, -1.57), (c + [-0.1, 0, -0.1], -1.57),
+                 (c + [0.1, 0.1, 0.0], 0.0), (c + [0.1, -0.05, 0.05], 1.2), (c + [0, -0.1, 0.0], -0.3),
+                 (c, 0.0)]
+        rows = []
+        for target, yaw_req in moves:
+            p, _ = sc.tcp()
+            target = np.asarray(target, float)
+            yaw_t = sc.pick_yaw(yaw_req, target)
+            plan, reason = sc.plan_move(target, yaw_t)
+            assert plan is not None, (name, target, yaw_req, reason)
+            o = sc.run(plan)
+            assert o.status == "done", (name, o)
+            t_settle = sc.wait_settled(max_s=1.5)
+            p1, _ = sc.tcp()
+            sc.idle(1.5)
+            p2, _ = sc.tcp()
+            rows.append((1e3 * float(np.linalg.norm(p1 - target)), t_settle, 1e3 * float(np.linalg.norm(p2 - p1))))
+        r = np.array(rows)
+        RESULTS.setdefault(name, {})["real_settle"] = dict(
+            max_err_mm=round(float(r[:, 0].max()), 3), max_settle_s=round(float(r[:, 1].max()), 2),
+            max_idle_drift_mm=round(float(r[:, 2].max()), 3), chatter_ticks=sc.ex.n_chatter_ticks)
+        assert r[:, 0].max() < 0.5, (name, rows)
+        assert r[:, 1].max() <= 0.5, (name, rows)
+        assert r[:, 2].max() < 1.0, (name, rows)
+
+
+def test_wrist_end_stop_rejected():
+    """Panda: turning the hand the same way again and again ends in a clear "wrist rotation limit" rejection,
+    never in a big elbow/shoulder twist that turns the hand (review: joint1 ~ 2, joint3 ~ -1.6)."""
+    sc = RealScene("panda")
+    c = np.array([0.45, 0.0, 0.2])
+    plan, reason = sc.plan_move(c, 0.0)
+    assert plan is not None, reason
+    sc.run(plan)
+    reason = ""
+    for _ in range(10):
+        _, yaw = sc.tcp()
+        plan, reason = plan_cartesian(sc.model, sc.robot, sc.ik, sc.data, c, topdown_quat(sc.robot, yaw + 0.8),
+                                      speed_mps=SPEED, control_dt=CONTROL_DT, max_duration_s=MAX_DUR,
+                                      settle_ticks=SETTLE, symmetric_gripper=False)
+        if plan is None:
+            break
+        assert np.max(np.abs(plan.arm_q[:, [0, 2]] - np.asarray(sc.robot.home_qpos)[[0, 2]])) < 0.3, \
+            "the hand was turned with the elbow/shoulder"
+        assert sc.run(plan).status == "done"
+    assert plan is None and "wrist" in reason and "rotation limit" in reason, reason
+    RESULTS.setdefault("panda", {})["wrist_limit_reason"] = reason
+
+
+def _random_pick_place_cycles(name: str, n_cycles: int, seed: int) -> dict:
+    """Agent-like random pick/place cycles on a real scene: approach above a random spot in <= 0.15 m steps with
+    a random grasp yaw, guarded descent, close, lift, carry to another spot with another yaw, guarded descent,
+    open, lift. Returns statistics; rejections lists every planning rejection of an in-bounds target."""
+    sc = RealScene(name)
+    rng = np.random.default_rng(seed)
+    lo, hi = sc.lo, sc.hi
+    posture = np.asarray(sc.robot.ik_nullspace_qpos or sc.robot.home_qpos, float)
+    st = dict(rejections=[], outcomes={}, err_done_mm=[], settle_s=[], max_redundant_dev=0.0,
+              max_dev_excl_wrist=0.0, wrist_margin_min=np.inf, n_motions=0)
+
+    def record_q():
+        q = sc.q()
+        st["max_dev_excl_wrist"] = max(st["max_dev_excl_wrist"], float(np.max(np.abs(q[:-1] - posture[:-1]))))
+        if len(q) == 7:     # Panda: joint3 is the redundant (elbow self-motion) joint, posture 0
+            st["max_redundant_dev"] = max(st["max_redundant_dev"], abs(float(q[2] - posture[2])))
+        st["wrist_margin_min"] = min(st["wrist_margin_min"], float(min(q[-1] - sc.ik.lower[-1],
+                                                                       sc.ik.upper[-1] - q[-1])))
+
+    def motion(target, yaw_t, guarded=False):
+        assert np.all(target >= lo - 1e-9) and np.all(target <= hi + 1e-9)
+        plan, reason = sc.plan_move(target, yaw_t, guarded)
+        if plan is None:
+            st["rejections"].append((np.round(target, 3).tolist(), round(yaw_t, 2), np.round(sc.q(), 2).tolist(),
+                                     reason[:120]))
+            return None
+        o = sc.run(plan)
+        st["n_motions"] += 1
+        st["outcomes"][o.status] = st["outcomes"].get(o.status, 0) + 1
+        st["settle_s"].append(sc.wait_settled(max_s=1.0))
+        if o.status == "done":
+            st["err_done_mm"].append(1e3 * float(np.linalg.norm(sc.tcp()[0] - target)))
+        record_q()
+        return o
+
+    def goto(target, yaw_req, guarded=False):
+        yaw_t = sc.pick_yaw(yaw_req, target)
+        p, yaw = sc.tcp()
+        if abs(yaw_t - yaw) > MAX_ROTATION:          # the agent rotates in two calls
+            if motion(p, yaw + 0.5 * (yaw_t - yaw)) is None:
+                return None
+            p, yaw = sc.tcp()
+        n = max(1, int(np.ceil(np.linalg.norm(target - p) / MAX_TRANSLATION)))
+        o = None
+        for k in range(1, n + 1):
+            o = motion(p + (target - p) * k / n, yaw_t, guarded and k == n)
+            if o is None:
+                return None
+        return o
+
+    def grip(cmd):
+        sc.run(plan_gripper(sc.robot, sc.data, cmd, control_dt=CONTROL_DT, duration_s=1.2, model=sc.model))
+
+    z_up, z_low = lo[2] + 0.12, lo[2] + 0.005
+    for _ in range(n_cycles):
+        spots = [np.array([rng.uniform(lo[0] + 0.03, hi[0] - 0.03), rng.uniform(lo[1] + 0.03, hi[1] - 0.03)])
+                 for _ in range(2)]
+        for spot, cmd in zip(spots, ("close", "open")):
+            yaw_req = float(rng.uniform(-np.pi / 2, np.pi / 2))
+            if goto(np.array([*spot, z_up]), yaw_req) is None:
+                break
+            if goto(np.array([*spot, z_low]), yaw_req, guarded=True) is None:
+                break
+            grip(cmd)
+            p, _ = sc.tcp()
+            if goto(np.array([p[0], p[1], z_up]), yaw_req) is None:
+                break
+    # back home with a joint move
+    q = sc.q()
+    o = sc.run(plan_joint(q, np.asarray(sc.robot.home_qpos, float), max_joint_speed=1.0, control_dt=CONTROL_DT,
+                          settle_ticks=SETTLE))
+    st["home_status"] = o.status
+    return st
+
+
+def test_random_pick_place_cycles():
+    """R1-3: 30+ random agent-like pick/place cycles per robot (with yaw changes) on the real scenes: no
+    spurious unreachable / reconfiguration rejection of in-bounds targets, accurate settled moves, and bounded
+    joint drift (Panda redundant joint3 stays near its posture; the wrist never winds up to its limit)."""
+    for name, n_cycles, seed in (("panda", 32, 1), ("ur5e_2f85", 32, 2)):
+        st = _random_pick_place_cycles(name, n_cycles, seed)
+        err = np.array(st["err_done_mm"])
+        RESULTS.setdefault(name, {})["random_cycles"] = dict(
+            cycles=n_cycles, motions=st["n_motions"], outcomes=st["outcomes"], rejections=len(st["rejections"]),
+            first_rejections=st["rejections"][:3], err_done_mm_p50=round(float(np.median(err)), 3),
+            err_done_mm_max=round(float(err.max()), 3), settle_s_max=round(float(max(st["settle_s"])), 2),
+            max_dev_excl_wrist_rad=round(st["max_dev_excl_wrist"], 2),
+            panda_joint3_dev_max_rad=round(st["max_redundant_dev"], 2),
+            wrist_margin_min_rad=round(st["wrist_margin_min"], 2), home=st["home_status"])
+        assert not st["rejections"], (name, st["rejections"][:5])
+        assert st["n_motions"] >= 8 * n_cycles, (name, st["n_motions"])
+        assert st["outcomes"].get("aborted", 0) == 0, st["outcomes"]
+        assert np.median(err) < 0.3 and np.percentile(err, 95) < 0.5, (name, np.percentile(err, [50, 95, 100]))
+        assert max(st["settle_s"]) <= 0.5, (name, max(st["settle_s"]))
+        assert st["wrist_margin_min"] > 0.1, (name, st["wrist_margin_min"])
+        if name == "panda":
+            assert st["max_redundant_dev"] < 0.6, st["max_redundant_dev"]
+        assert st["home_status"] == "done"
 
 
 def _print_results():

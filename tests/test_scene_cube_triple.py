@@ -415,6 +415,138 @@ def test_scripted_pick_and_place():
     assert np.linalg.norm(others1 - others0, axis=1).max() < 0.002
 
 
+
+class _Scripted:
+    """Joint-space servo driver for the judge tests (privileged poses, IK per tick, smoothstep timing)."""
+
+    def __init__(self, task, m, d):
+        self.task, self.m, self.d = task, m, d
+        self.spec = task.robot()
+        self.ids = task._get_ids(m)
+        self.ik, _ = _make_ik(m, self.spec)
+        self.q_cmd = np.array(self.spec.home_qpos, float)
+        self.grip = self.spec.gripper_ctrl_open
+
+    def tick(self):
+        self.d.ctrl[self.ids["arm_actuator_ids"]] = self.q_cmd
+        self.d.ctrl[self.ids["gripper_actuator_id"]] = self.grip
+        mujoco.mj_step(self.m, self.d, SUBSTEPS)
+
+    def hold(self, n):
+        for _ in range(n):
+            self.tick()
+
+    def move(self, target, yaw, duration=1.5, settle=15):
+        p0 = self.spec.tcp_pose_base(self.m, self.d)[0]
+        quat = topdown_quat(self.spec, yaw)
+        n = int(duration / 0.02)
+        for k in range(1, n + 1):
+            s = k / n
+            s = s * s * (3 - 2 * s)
+            q, ok = self.ik(self.q_cmd, p0 + s * (np.asarray(target) - p0), quat, self.d)
+            assert ok, "IK failed"
+            self.q_cmd = q
+            self.tick()
+        self.hold(settle)
+
+    def cube_yaw(self, i):
+        a = self.ids["cube_qpos_adr"][i]
+        yaw = 2 * np.arctan2(self.d.qpos[a + 6], self.d.qpos[a + 3])
+        return (yaw + np.pi / 4) % (np.pi / 2) - np.pi / 4
+
+
+def test_judge_requires_release_and_rest():
+    """Regression (review round 1, R1-1): OGBench's distance-only criterion is met while the last cube is still
+    held in the gripper 3.5 cm above / inside its ghost; our judge must say False until the cube is released and at
+    rest, and True once the gripper has let go and moved away."""
+    task, m, d = _setup("task1_single_pnp", seed=0)
+    drv = _Scripted(task, m, d)
+    j = task.judge(m, d)
+    assert not j.success and j.details["n_at_goal"] == 2 and j.details["all_at_rest"]
+    i = [k for k, c in enumerate(ct.COLOR_NAMES) if not j.details["cubes"][c]["at_goal"]][0]
+    color = ct.COLOR_NAMES[i]
+    cube = _cube_pos(task, m, d)[i]
+    goal = d.mocap_pos[drv.ids["ghost_mocap_ids"][i]].copy()
+    yaw = drv.cube_yaw(i)
+    drv.move([cube[0], cube[1], 0.10], yaw)
+    drv.move([cube[0], cube[1], 0.02], yaw, 1.0)
+    drv.grip = drv.spec.gripper_ctrl_closed
+    drv.hold(40)
+    drv.move([cube[0], cube[1], 0.10], yaw)
+    drv.move([goal[0], goal[1], 0.10], 0.0, 2.0)
+
+    # held 3.5 cm above the goal: OGBench success, ours not (cube touches the gripper)
+    drv.move([goal[0], goal[1], 0.055], 0.0, 1.0, settle=25)
+    j = task.judge(m, d)
+    c = j.details["cubes"][color]
+    print(f"  held above goal: dist {c['dist']:.3f} m, ogbench_success {j.details['ogbench_success']}, "
+          f"success {j.success}, robot_contact {j.details['robot_contact']}")
+    assert j.details["ogbench_success"] and j.progress == 1.0
+    assert not j.success and c["touching_robot"] and not c["placed"]
+    assert j.details["gripper_contact"] == [color] and j.details["robot_contact"] == [color]
+
+    # held inside the ghost: still not a success
+    drv.move([goal[0], goal[1], 0.022], 0.0, 1.0, settle=25)
+    j = task.judge(m, d)
+    assert j.details["ogbench_success"] and not j.success
+
+    # drop from 3 cm above the ghost: while falling (inside the 4 cm radius) the cube is not at rest
+    drv.move([goal[0], goal[1], 0.05], 0.0, 1.0, settle=25)
+    drv.grip = drv.spec.gripper_ctrl_open
+    seen_falling = False
+    for _ in range(40):
+        drv.tick()
+        j = task.judge(m, d)
+        c = j.details["cubes"][color]
+        if c["at_goal"] and not c["touching_robot"] and not c["at_rest"]:
+            seen_falling = True
+            assert not j.success
+    assert seen_falling, "never saw the released cube moving inside the goal radius"
+
+    # released, gripper moved away, cube at rest -> success
+    drv.move([goal[0], goal[1], 0.15], 0.0, 1.0, settle=50)
+    j = task.judge(m, d)
+    print(f"  released: dist {j.details['cubes'][color]['dist']:.3f} m, success {j.success}, "
+          f"speeds {[c['speed'] for c in j.details['cubes'].values()]}")
+    assert j.success and j.progress == 1.0 and j.details["n_placed"] == 3 and j.details["ogbench_success"]
+
+    # pressing the closed gripper on top of a placed cube (contact, no grasp) -> not a success
+    drv.grip = drv.spec.gripper_ctrl_closed
+    drv.hold(30)
+    top = _cube_pos(task, m, d)[i]
+    drv.move([top[0], top[1], 0.08], 0.0, 1.0)
+    drv.move([top[0], top[1], 0.045], 0.0, 1.0, settle=25)     # closed fingertips ~1.8 cm below the TCP
+    j = task.judge(m, d)
+    assert j.details["robot_contact"] == [color] and not j.success, j.details
+    drv.move([top[0], top[1], 0.15], 0.0, 1.0, settle=50)
+    assert task.judge(m, d).success
+
+
+def test_judge_rest_thresholds():
+    """Privileged: a cube at its goal that moves (linear or angular) is not placed; a resting 3-cube tower is."""
+    task, m, d = _setup("task5_stack", seed=2)
+    ids = task._get_ids(m)
+    for i, a in enumerate(ids["cube_qpos_adr"]):
+        d.qpos[a:a + 3] = d.mocap_pos[ids["ghost_mocap_ids"][i]]
+        d.qpos[a + 3:a + 7] = [1, 0, 0, 0]
+    d.qvel[:] = 0
+    mujoco.mj_forward(m, d)
+    mujoco.mj_step(m, d, 500)
+    j = task.judge(m, d)
+    assert j.success and j.details["all_at_rest"], j.details
+    worst = max(max(c["speed"], c["angspeed"]) for c in j.details["cubes"].values())
+    top = int(np.argmax(_cube_pos(task, m, d)[:, 2]))
+    dof = ids["cube_dof_adr"][top]
+    for vel, ok in ((np.r_[0.2, 0, 0, 0, 0, 0], False), (np.r_[0, 0, 0, 0, 0, 2.0], False),
+                    (np.r_[0.01, 0, 0, 0, 0, 0.1], True)):
+        d2 = mujoco.MjData(m)
+        d2.qpos[:], d2.qvel[:], d2.mocap_pos[:], d2.act[:] = d.qpos, d.qvel, d.mocap_pos, d.act
+        d2.qvel[dof:dof + 6] = vel
+        mujoco.mj_forward(m, d2)
+        j2 = task.judge(m, d2)
+        assert j2.success == ok and j2.details["ogbench_success"], (vel, j2.details)
+    print(f"  resting tower: max cube speed {worst:.2e} (m/s or rad/s) -> success; moving top cube -> failure")
+
 # ------------------------------------------------------------------------------------------------------------------
 _DUMP_SRC = r'''
 import numpy as np, mujoco

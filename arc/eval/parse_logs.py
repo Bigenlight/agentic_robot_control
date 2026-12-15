@@ -13,8 +13,13 @@ Formats (docs/research/agent_cli_isolation.md):
 - Codex TUI rollout (<CODEX_HOME>/sessions/**/rollout-*.jsonl): best effort (token_count events, function calls).
 
 Integrity: the agent must work only through the robot tools and inside its workspace. We flag file-tool paths
-outside the workspace, shell commands that touch simulator internals or talk to the sim HTTP API directly, and
-tools that are not allowed. `hard` violations make `integrity.ok` false.
+outside the workspace, shell commands that touch simulator internals or talk to the sim HTTP API directly,
+tools that are not allowed, and ANY sub-agent activity (Claude Agent/Task tool or sidechain messages, Codex
+collaboration tools / collab items / extra threads): a sub-agent may run another model, so the trial no longer
+measures the requested one. `hard` violations make `integrity.ok` false.
+
+`strip_inline_images` rewrites an event log with base64 image payloads replaced by a short placeholder (the PNGs
+the agent saw are kept in <run_dir>/frames by the server anyway).
 """
 from __future__ import annotations
 
@@ -42,6 +47,16 @@ SIM_INTERNAL_PATTERNS = [
 SIM_HTTP_PATTERN = r"(127\.0\.0\.1|localhost|0\.0\.0\.0)(:\d+)?|ARC_SIM_URL"
 INTROSPECTION_PATTERN = r"(^|[\s;&|(])(ps|pgrep|printenv|env|lsof|netstat|ss)(\s|$)|/proc/"
 MAX_VIOLATIONS = 60
+CLAUDE_SUBAGENT_TOOLS = {"Agent", "Task"}
+CODEX_SUBAGENT_TOOLS = {"spawn_agent", "followup_task", "send_message", "wait_agent", "interrupt_agent",
+                        "list_agents", "send_input", "close_agent", "resume_agent"}
+CODEX_SUBAGENT_ITEM = re.compile(r"collab|sub_?agent|spawn", re.I)
+# Text of agent/API failures that make a trial invalid (not the agent's fault / no real attempt).
+API_ERROR_PATTERN = re.compile(
+    r"not logged in|please run /login|invalid api key|authentication|unauthori[sz]ed|\b40[13]\b|rate.?limit|"
+    r"usage limit|quota|overloaded|\b529\b|credit balance|not supported when using codex|requires a newer version|"
+    r"model metadata for .* not found|unknown model|model .*does not exist|stream disconnected|internal server error|"
+    r"api error|connection (refused|reset|error)", re.I)
 
 
 # ---------------------------------------------------------------------------------------------- helpers
@@ -65,6 +80,73 @@ def read_jsonl(path_or_lines) -> list[dict]:
         if isinstance(obj, dict):
             out.append(obj)
     return out
+
+
+_B64_RE = re.compile(r"^[A-Za-z0-9+/=\s]+$")
+
+
+def _strip_obj(o, stats: dict):
+    """Recursively replace image payloads: {"type": "image", "data": b64} (MCP / Codex), {"type": "image",
+    "source": {"data": b64}} (Anthropic), data:image URLs and any other huge base64 string."""
+    if isinstance(o, dict):
+        is_img = o.get("type") in ("image", "input_image") or str(o.get("mimeType") or o.get("media_type") or
+                                                                  "").startswith("image/")
+        out = {}
+        for k, v in o.items():
+            if isinstance(v, str) and len(v) > 256 and (
+                    (is_img and k in ("data", "image_url", "url", "blob"))
+                    or v.startswith("data:image/")
+                    or (len(v) > 20000 and _B64_RE.match(v[:4096]))):
+                stats["images"] += 1
+                stats["chars"] += len(v)
+                mime = o.get("mimeType") or o.get("media_type") or (v[5:v.find(";")] if v.startswith("data:") else
+                                                                     "image")
+                out[k] = f"<{mime} stripped by arc.eval: {len(v)} base64 chars, ~{len(v) * 3 // 4 // 1024} KB>"
+            else:
+                out[k] = _strip_obj(v, stats)
+        return out
+    if isinstance(o, list):
+        return [_strip_obj(v, stats) for v in o]
+    return o
+
+
+def strip_inline_images(path: Path, min_line_chars: int = 2000) -> dict:
+    """Rewrite a JSONL event log in place with base64 images replaced by placeholders (size noted).
+    Lines that are not JSON are kept verbatim. Returns {"images", "chars", "bytes_before", "bytes_after"}."""
+    path = Path(path)
+    stats = {"images": 0, "chars": 0, "bytes_before": 0, "bytes_after": 0}
+    if not path.is_file():
+        return stats
+    stats["bytes_before"] = path.stat().st_size
+    tmp = path.with_name(path.name + ".strip.tmp")
+    with path.open("r", errors="replace") as fin, tmp.open("w") as fout:
+        for ln in fin:
+            body = ln.rstrip("\n")
+            if len(body) >= min_line_chars and body.lstrip().startswith("{"):
+                try:
+                    obj = json.loads(body)
+                except json.JSONDecodeError:
+                    obj = None
+                if obj is not None:
+                    n0 = stats["images"]
+                    new = _strip_obj(obj, stats)
+                    if stats["images"] != n0:
+                        body = json.dumps(new, ensure_ascii=False, separators=(",", ":"))
+            fout.write(body + ("\n" if ln.endswith("\n") else ""))
+    if stats["images"]:
+        os.replace(tmp, path)
+    else:
+        tmp.unlink()
+    stats["bytes_after"] = path.stat().st_size
+    return stats
+
+
+def api_error_in(texts) -> str | None:
+    """First text that looks like an API / login / model-availability failure, else None."""
+    for t in texts or []:
+        if t and API_ERROR_PATTERN.search(str(t)):
+            return str(t)[:300]
+    return None
 
 
 def robot_tool_of(name: str) -> str | None:
@@ -114,6 +196,9 @@ class Integrity:
         return abspath == self.ws or abspath.startswith(self.ws + os.sep)
 
     # -- checks
+    def subagent(self, tool: str, detail: str) -> None:
+        self._add("subagent_activity", "hard", tool, detail)
+
     def tool_used(self, name: str) -> None:
         if robot_tool_of(name) is not None or name in self.allowed:
             return
@@ -207,13 +292,15 @@ def parse_claude_stream(path_or_lines, workspace: Path, *, allow_bash: bool = Fa
     tool_errors = 0
     models: Counter = Counter()
     final_text = ""
+    sidechain = 0
     for ev in events:
         t = ev.get("type")
+        if t in ("assistant", "user") and (ev.get("isSidechain") or ev.get("parent_tool_use_id")):
+            sidechain += 1   # a sub-agent's message (not counted as the main agent's usage / tool calls)
+            continue
         if t == "system" and ev.get("subtype") == "init":
             init = ev
         elif t == "assistant":
-            if ev.get("isSidechain"):
-                continue
             msg = ev.get("message") or {}
             mid = msg.get("id") or ev.get("uuid") or str(len(msg_usage))
             if isinstance(msg.get("usage"), dict):
@@ -237,10 +324,17 @@ def parse_claude_stream(path_or_lines, workspace: Path, *, allow_bash: bool = Fa
             result = ev
 
     counts: Counter = Counter()
+    if sidechain:
+        integ.subagent("sidechain", f"{sidechain} sub-agent (sidechain) messages in the log")
+    spawned = _int(((result or {}).get("subagent_stats") or {}).get("spawned"))
+    if spawned:
+        integ.subagent("result", f"subagent_stats.spawned={spawned}")
     for name, inp in tool_uses.values():
         rt = robot_tool_of(name)
         counts[f"robot.{rt}" if rt else name] += 1
         integ.tool_used(name)
+        if name in CLAUDE_SUBAGENT_TOOLS:
+            integ.subagent(name, json.dumps(inp)[:200])
         if rt is not None:
             continue
         if name in ("Read", "Write", "Edit", "MultiEdit", "NotebookEdit"):
@@ -317,9 +411,13 @@ def parse_claude_stream(path_or_lines, workspace: Path, *, allow_bash: bool = Fa
         "n_robot_tool_calls": n_robot,
         "n_other_tool_calls": sum(counts.values()) - n_robot,
         "n_tool_errors": tool_errors,
+        "n_shell_commands": counts.get("Bash", 0),
         "result_subtype": (result or {}).get("subtype"),
         "result_is_error": (result or {}).get("is_error"),
+        "api_error_status": (result or {}).get("api_error_status"),
+        "terminal_reason": (result or {}).get("terminal_reason"),
         "permission_denials": len((result or {}).get("permission_denials") or []),
+        "subagents_spawned": spawned,
         "final_message": str((result or {}).get("result") or final_text)[:2000],
         "init_audit": audit,
         "integrity": integ.summary(),
@@ -348,17 +446,25 @@ def parse_codex_jsonl(path_or_lines, workspace: Path) -> dict:
     errors: list[str] = []
     final_text = ""
     thread_id = None
+    thread_ids: list = []
+    turn_failed = 0
+    model = None
     seen_items: set = set()
     for ev in events:
         t = ev.get("type")
+        if isinstance(ev.get("model"), str):
+            model = ev["model"]           # not emitted by 0.169; picked up if a later version adds it
         if t == "thread.started":
-            thread_id = ev.get("thread_id")
+            thread_id = thread_id or ev.get("thread_id")
+            if ev.get("thread_id") not in thread_ids:
+                thread_ids.append(ev.get("thread_id"))
         elif t == "turn.completed":
             n_turns += 1
             for k, v in (ev.get("usage") or {}).items():
                 if isinstance(v, (int, float)):
                     tot[k] += v
         elif t in ("turn.failed", "error"):
+            turn_failed += t == "turn.failed"
             e = ev.get("error") if isinstance(ev.get("error"), dict) else ev
             errors.append(str(e.get("message") or e)[:300])
         elif t == "item.completed":
@@ -368,13 +474,20 @@ def parse_codex_jsonl(path_or_lines, workspace: Path) -> dict:
                 if iid in seen_items:
                     continue
                 seen_items.add(iid)
-            ity = it.get("type") or it.get("item_type")
+            ity = str(it.get("type") or it.get("item_type") or "")
+            if isinstance(it.get("model"), str):
+                model = it["model"]
             if ity == "mcp_tool_call":
                 server, tool = it.get("server"), it.get("tool")
                 name = f"mcp__{server}__{tool}"
                 rt = robot_tool_of(name)
                 counts[f"robot.{rt}" if rt else name] += 1
                 integ.tool_used(name)
+                if tool in CODEX_SUBAGENT_TOOLS or server == "collaboration":
+                    integ.subagent(name, json.dumps(it.get("arguments"))[:200])
+            elif ity != "agent_message" and CODEX_SUBAGENT_ITEM.search(ity):
+                counts[ity] += 1
+                integ.subagent(ity, json.dumps(it)[:200])
             elif ity == "command_execution":
                 counts["shell"] += 1
                 integ.shell("shell", it.get("command"))
@@ -389,9 +502,13 @@ def parse_codex_jsonl(path_or_lines, workspace: Path) -> dict:
                 final_text = it.get("text") or final_text
             elif ity == "error":
                 errors.append(str(it.get("message"))[:300])
+    if len([x for x in thread_ids if x]) > 1:
+        integ.subagent("thread.started", f"{len(thread_ids)} threads: {thread_ids[:5]}")
     if n_turns:
         inp, out = _int(tot.get("input_tokens")), _int(tot.get("output_tokens"))
         usage.update(input_tokens=inp, output_tokens=out, cache_read_tokens=_int(tot.get("cached_input_tokens")),
+                     cache_creation_tokens=_int(tot.get("cache_write_input_tokens")) if "cache_write_input_tokens"
+                     in tot else None,
                      reasoning_tokens=_int(tot.get("reasoning_output_tokens")), total_tokens=inp + out,
                      num_turns=n_turns)
     else:
@@ -400,8 +517,10 @@ def parse_codex_jsonl(path_or_lines, workspace: Path) -> dict:
     return {
         "client": "codex",
         "usage": usage,
-        "model_resolved": None,
+        "model_resolved": model,
         "thread_id": thread_id,
+        "n_turn_failed": turn_failed,
+        "n_shell_commands": counts.get("shell", 0),
         "tool_calls": dict(counts),
         "n_tool_calls": sum(counts.values()),
         "n_robot_tool_calls": n_robot,
@@ -450,6 +569,8 @@ def parse_codex_rollout(path_or_lines, workspace: Path) -> dict:
                 robot_fc[rt] += 1
                 continue
             counts[name] += 1
+            if name.split(".")[-1].split("__")[-1] in CODEX_SUBAGENT_TOOLS or p.get("namespace") == "collaboration":
+                integ.subagent(name, str(p.get("arguments") or p.get("input") or "")[:200])
             raw = p.get("arguments") or p.get("input") or ""
             args = {}
             if isinstance(raw, str):
@@ -480,12 +601,34 @@ def parse_codex_rollout(path_or_lines, workspace: Path) -> dict:
                      reasoning_tokens=_int(last_total.get("reasoning_output_tokens")), total_tokens=inp + out,
                      num_turns=n_turns or None)
     n_robot = sum(robot.values())
+    n_shell = sum(v for k, v in counts.items() if k in ("shell", "exec_command", "local_shell_call", "local_shell"))
     return {
         "client": "codex", "usage": usage, "model_resolved": model, "tool_calls": dict(counts),
+        "n_shell_commands": n_shell,
         "n_tool_calls": sum(counts.values()), "n_robot_tool_calls": n_robot,
         "n_other_tool_calls": sum(counts.values()) - n_robot, "n_tool_errors": None,
         "final_message": final_text[:2000], "init_audit": {}, "integrity": integ.summary(), "n_events": len(events),
     }
+
+
+def merge_codex_rollout(parsed: dict, roll: dict) -> dict:
+    """Complete a `parse_codex_jsonl` result with the session rollout (in place): usage when the jsonl has none
+    (Codex reports usage only at turn.completed, so a run stopped mid-turn has none there; the rollout has
+    cumulative token_count events), the real model from turn_context, and sub-agent activity seen only there."""
+    if (parsed.get("usage") or {}).get("source") == "none" and (roll.get("usage") or {}).get("source") != "none":
+        parsed["usage"] = roll["usage"]
+    if roll.get("model_resolved"):
+        parsed["model_resolved"] = roll["model_resolved"]
+        parsed["model_resolved_source"] = "codex_rollout"
+    rint, pint = roll.get("integrity") or {}, parsed.get("integrity") or {}
+    if "subagent_activity" in (rint.get("flags") or {}) and "subagent_activity" not in (pint.get("flags") or {}):
+        flags = dict(pint.get("flags") or {})
+        flags["subagent_activity"] = rint["flags"]["subagent_activity"]
+        viol = list(pint.get("violations") or []) + [v for v in rint.get("violations") or []
+                                                     if v.get("code") == "subagent_activity"]
+        hard = sorted(set(pint.get("hard_flags") or []) | {"subagent_activity"})
+        parsed["integrity"] = {**pint, "ok": False, "hard_flags": hard, "flags": flags, "violations": viol}
+    return parsed
 
 
 # ---------------------------------------------------------------------------------------------- TUI logs

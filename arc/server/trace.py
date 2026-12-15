@@ -1,11 +1,15 @@
-"""Per-run logging: trace.jsonl, the exact PNG frames the agent saw, episode.json, admin_token.
+"""Per-run logging: trace.jsonl, the exact PNG frames the agent saw, episode.json, judge_trace.jsonl, admin_token.
 
 Layout of `<run_dir>`:
-    trace.jsonl                 one JSON row per tool call (privileged judge snapshot included)
+    trace.jsonl                 one JSON row per tool call (NO judge data: it is written while the episode runs)
+    judge_trace.jsonl           privileged judge snapshots (one per tool call + polled success flips), written
+                                only when the episode has ended (nothing judge-derived is on disk mid-episode)
     frames/<call:04d>_<label>.png   every image returned to the agent, byte-identical to what was sent
-    episode.json                current episode summary, rewritten (atomically) after every call
+    episode.json                current episode summary, rewritten (atomically) after every call; the
+                                judge-derived fields are filled in only when the episode ends
     episodes/<episode_id>.json  archived summaries of episodes ended by an admin reset
-    admin_token                 secret for the /admin/* endpoints (mode 0600)
+    admin_token                 secret for the /admin/* endpoints (mode 0600); NOT written when the token
+                                comes from the environment (ARC_ADMIN_TOKEN)
 """
 from __future__ import annotations
 
@@ -71,6 +75,15 @@ class TraceWriter:
         line = dumps(row, ensure_ascii=False)
         with self._lock:
             self._trace.write(line + "\n")
+
+    def append_judge_rows(self, rows: list[dict]) -> None:
+        """Append privileged judge rows to judge_trace.jsonl (call only after the episode ended)."""
+        if not rows:
+            return
+        text = "".join(dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        with self._lock:
+            with open(self.run_dir / "judge_trace.jsonl", "a", encoding="utf-8") as fh:
+                fh.write(text)
 
     def _write_json_atomic(self, path: Path, obj: dict) -> None:
         tmp = path.with_suffix(path.suffix + ".tmp")

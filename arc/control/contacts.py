@@ -15,8 +15,14 @@ Gripper bodies and finger sides (heuristic)
     subtree of the TCP site's body plus the finger-joint bodies.
 
 "Holding" (tactile, no identity)
-    Both the left and the right finger touch the SAME non-robot body and the measured opening is
-    > ``HOLD_MIN_OPENING_M`` (fingers not fully closed on nothing).
+    Both the left and the right finger touch the SAME MOVABLE non-robot body (not welded to the world:
+    ``body_weldid != 0``; open fingertips resting on the table are not "holding") and the measured opening
+    is > ``HOLD_MIN_OPENING_M`` (fingers not fully closed on nothing).
+
+Finger sides
+    "left"/"right" are the robot model's names and are NOT consistent across robots (Panda left finger is
+    on base -y at yaw 0, the 2F-85 left pad on +y). Agent-facing text should use the count
+    ``n_fingers`` ("one finger" / "both fingers") instead of the side.
 
 Guarded-stop semantics (new_unexpected_contacts)
     A contact is "unexpected" if its (robot-side body, other body) pair was not in the baseline taken at
@@ -124,6 +130,12 @@ def robot_bodies(model: mujoco.MjModel, robot: RobotSpec) -> _RobotBodies:
     return out
 
 
+def is_movable(model: mujoco.MjModel, body: int) -> bool:
+    """True if the body can move relative to the world (it has a joint somewhere up its chain, e.g. a free
+    object), False for bodies welded to the world (table, fixtures, the world body)."""
+    return int(model.body_weldid[body]) != 0
+
+
 def _other_category(model: mujoco.MjModel, geom: int) -> str:
     body = int(model.geom_bodyid[geom])
     gname = (model.geom(geom).name or "").lower()
@@ -167,26 +179,31 @@ def gripper_contacts(model: mujoco.MjModel, data: mujoco.MjData, robot: RobotSpe
     """Tactile summary of the gripper (uses the contacts of the last mj_forward / mj_step).
 
     Returns:
-        {"left_finger": bool, "right_finger": bool, "palm": bool, "holding": bool} where each finger/palm
-        flag means "touches some non-robot geom" and ``holding`` means both fingers touch the same
-        non-robot body while the opening is > 2 mm. No identity of the touched body is returned.
+        {"left_finger": bool, "right_finger": bool, "palm": bool, "holding": bool, "n_fingers": int}
+        where each finger/palm flag means "touches some non-robot geom", ``n_fingers`` (0, 1 or 2) counts
+        the touching fingers (use it for agent text: left/right differ between robot models), and
+        ``holding`` means both fingers touch the same MOVABLE non-robot body while the opening is > 2 mm.
+        No identity of the touched body is returned.
     """
     rb = robot_bodies(model, robot)
     touched: dict[int, set[int]] = {SIDE_PALM: set(), SIDE_LEFT: set(), SIDE_RIGHT: set()}
     for _, _, side, _, ob, _ in _iter_gripper_world_contacts(model, data, rb):
         touched[side].add(ob)
-    common = touched[SIDE_LEFT] & touched[SIDE_RIGHT]
+    common = {b for b in touched[SIDE_LEFT] & touched[SIDE_RIGHT] if is_movable(model, b)}
     holding = bool(common) and _opening(model, data, robot) > HOLD_MIN_OPENING_M
+    left, right = bool(touched[SIDE_LEFT]), bool(touched[SIDE_RIGHT])
     return {
-        "left_finger": bool(touched[SIDE_LEFT]),
-        "right_finger": bool(touched[SIDE_RIGHT]),
+        "left_finger": left,
+        "right_finger": right,
         "palm": bool(touched[SIDE_PALM]),
         "holding": holding,
+        "n_fingers": int(left) + int(right),
     }
 
 
 def held_bodies(model: mujoco.MjModel, data: mujoco.MjData, robot: RobotSpec) -> set[int]:
-    """Ids of non-robot bodies touched by BOTH fingers (candidates for "the object in the hand").
+    """Ids of MOVABLE non-robot bodies touched by BOTH fingers (candidates for "the object in the hand").
+    Bodies welded to the world (table, fixtures) are never "held".
 
     Privileged helper for the host (identity is never shown to the agent).
     """
@@ -200,7 +217,7 @@ def held_bodies(model: mujoco.MjModel, data: mujoco.MjData, robot: RobotSpec) ->
             right.add(ob)
     if _opening(model, data, robot) <= HOLD_MIN_OPENING_M:
         return set()
-    return left & right
+    return {b for b in left & right if is_movable(model, b)}
 
 
 def contact_baseline(model: mujoco.MjModel, data: mujoco.MjData, robot: RobotSpec) -> set:

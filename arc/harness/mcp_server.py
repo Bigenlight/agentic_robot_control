@@ -21,8 +21,8 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BeforeValidator, Field
 
-from arc.harness.client import (PARAM_DOCS, SERVER_INSTRUCTIONS, TOOL_DOCS, SimClient, SimClientError,
-                                reply_text, save_images)
+from arc.harness.client import (NOTE_MIN_LENGTH, PARAM_DOCS, SERVER_INSTRUCTIONS, TOOL_DOCS, SimClient,
+                                SimClientError, reply_text, save_images)
 
 log = logging.getLogger("arc.mcp")
 
@@ -68,7 +68,7 @@ def _forward(tool: str, args: dict):
 _LOG_LEVEL = os.environ.get("ARC_MCP_LOG", "WARNING").upper()
 mcp = MCPServer("robot", instructions=SERVER_INSTRUCTIONS, log_level=_LOG_LEVEL)
 
-Note = Annotated[str, Field(description=PARAM_DOCS["note"], min_length=1)]
+Note = Annotated[str, Field(description=PARAM_DOCS["note"], min_length=NOTE_MIN_LENGTH)]
 GripperCmd = Literal["open", "close"]
 
 
@@ -130,9 +130,9 @@ def move_to(
 
 @mcp.tool(description=TOOL_DOCS["move_by"], annotations=ACTION, structured_output=False)
 def move_by(
-    dx: Annotated[float, Field(description=PARAM_DOCS["dx"])],
-    dy: Annotated[float, Field(description=PARAM_DOCS["dy"])],
-    dz: Annotated[float, Field(description=PARAM_DOCS["dz"])],
+    dx: Annotated[float, Field(description=PARAM_DOCS["dx"])] = 0.0,
+    dy: Annotated[float, Field(description=PARAM_DOCS["dy"])] = 0.0,
+    dz: Annotated[float, Field(description=PARAM_DOCS["dz"])] = 0.0,
     dyaw: Annotated[float, Field(description=PARAM_DOCS["dyaw"])] = 0.0,
     gripper: Annotated[GripperCmd | None, Field(description=PARAM_DOCS["gripper"])] = None,
     guarded: Annotated[bool | None, Field(description=PARAM_DOCS["guarded"])] = None,

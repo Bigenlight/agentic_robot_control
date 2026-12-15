@@ -439,6 +439,118 @@ def test_judge_privileged():
     assert not jr.success, jr
 
 
+def _place_item(task, m, d, item, container, r, ang, height):
+    """Privileged: put `item` (upright, at rest) above `container` at radius r / angle ang, `height` above the rim;
+    move every other object off the table."""
+    ids = task._get_ids(m)
+    for o, _ in task.objects:
+        if o not in (item, container):
+            a = ids.obj_qpos[o]
+            d.qpos[a:a + 3] = [2.0, 2.0 + 0.3 * len(o), 0.2]
+    co, _ = _obj(m, d, container)
+    ch, ih = tt.object_info(task._key(container))["half"], tt.object_info(task._key(item))["half"]
+    a = ids.obj_qpos[item]
+    d.qpos[a:a + 3] = [co[0] + r * math.cos(ang), co[1] + r * math.sin(ang), co[2] + ch[2] + ih[2] + height]
+    d.qpos[a + 3:a + 7] = [1, 0, 0, 0]
+    d.qvel[ids.obj_dof[item]:ids.obj_dof[item] + 6] = 0.0
+    mujoco.mj_forward(m, d)
+
+
+def test_bowl_does_not_stay_tipped():
+    """Regression (review round 1, R1-7): the RoboCasa bowl (COM 2.8 cm above a 1.8 cm-radius foot) tipped 42 deg
+    onto its rim when the apple landed on the inner wall near the rim, and stayed there with the apple inside (judge
+    False). With the ballast + wider foot the bowl stays (or comes back) upright."""
+    for key in ("bowl", "bowl_large"):
+        info = tt.object_info(key)
+        assert info["ballast_density"] > 0 and tt.CATALOG[key].foot_frac >= 0.5
+    task, m, d0 = _reset(TASKS[0], 3)
+    b = m.body("bowl/object").id
+    com_h = m.body_ipos[b][2] + tt.object_info("bowl")["half"][2]
+    assert abs(m.body_mass[b] - tt.CATALOG["bowl"].mass) < 1e-6 and com_h < 0.017, (m.body_mass[b], com_h)
+    worst, n_ok = 0.0, 0
+    for r, ang in [(0.04, 0.0), (0.045, 1.0), (0.05, 0.0), (0.05, 2.0), (0.04, 4.0)]:
+        task, m, d = _reset(TASKS[0], 3)
+        _place_item(task, m, d, "apple", "bowl", r, ang, 0.03)
+        jr = _settle_and_judge(task, m, d, 3.0)
+        up = float(_obj(m, d, "bowl")[1][2, 2])
+        worst = max(worst, math.degrees(math.acos(min(1.0, up))))
+        assert up > 0.996, (r, ang, up, jr.details)          # < 5 deg
+        assert jr.success, (r, ang, jr.details)
+        n_ok += 1
+    # forced: bowl tipped 40 deg onto its rim with the apple inside -> rights itself, apple inside
+    task, m, d = _reset(TASKS[0], 3)
+    _place_item(task, m, d, "apple", "bowl", 0.0, 0.0, -0.02)
+    jr = _settle_and_judge(task, m, d, 1.0)
+    assert jr.success, jr.details
+    ids = task._get_ids(m)
+    a = ids.obj_qpos["bowl"]
+    tilt = math.radians(40.0)
+    d.qpos[a + 2] += 0.03
+    d.qpos[a + 3:a + 7] = [math.cos(tilt / 2), 0.0, math.sin(tilt / 2), 0.0]
+    a2 = ids.obj_qpos["apple"]
+    d.qpos[a2 + 2] += 0.03
+    mujoco.mj_forward(m, d)
+    jr = _settle_and_judge(task, m, d, 3.0)
+    up = float(_obj(m, d, "bowl")[1][2, 2])
+    assert up > 0.996, (up, jr.details)
+    print(f"  apple dropped onto the bowl's inner wall ({n_ok} cases): max final bowl tilt {worst:.1f} deg, judge True; "
+          f"bowl forced to 40 deg with the apple: righted (tilt {math.degrees(math.acos(min(1.0, up))):.1f} deg), "
+          f"apple {'inside' if jr.success else 'out'}")
+
+
+def test_panda_settles_after_moves():
+    """Regression (review round 1, R2-M4): after 15 cm Cartesian moves executed by arc.control's MotionExecutor
+    (50 Hz, gravity + velocity feed-forward) every Panda arm joint is slower than 0.02 rad/s within 0.5 s of the end
+    of the trajectory, and the TCP then stays put (< 1 mm over 1.5 s idle). Objects are moved off the table."""
+    from arc.control.ik import IKSolver
+    from arc.control.motion import MotionExecutor, plan_cartesian
+    task, m, d = _reset(TASKS[0], 0, settle=False)
+    spec, ids = task.robot(), task._get_ids(m)
+    for k, (o, _) in enumerate(task.objects):
+        a = ids.obj_qpos[o]
+        d.qpos[a:a + 3] = [0.9, -0.5 + 0.25 * k, 0.1]
+    mujoco.mj_forward(m, d)
+    mujoco.mj_step(m, d, task.settle_steps())
+    rid = spec.ids(m)
+    dofs = rid["arm_dof_adr"]
+    ex = MotionExecutor(m, spec, CONTROL_DT)
+    ex.reset(d)
+    ik = IKSolver(m, spec)
+    sub = int(round(CONTROL_DT / m.opt.timestep))
+    rng = np.random.default_rng(0)
+    lo = np.array(tt.WORKSPACE_LO) + [0.03, 0.03, 0.06]
+    hi = np.array(tt.WORKSPACE_HI) - [0.03, 0.03, 0.03]
+    worst_t, worst_drift, n = 0.0, 0.0, 0
+    for trial in range(10):
+        p0, R0 = spec.tcp_pose_base(m, d)
+        for _ in range(200):
+            v = rng.normal(size=3)
+            tgt = p0 + 0.15 * v / np.linalg.norm(v)
+            if np.all(tgt > lo) and np.all(tgt < hi):
+                break
+        yaw = yaw_of_tcp(spec, R0) + (0.5 if trial % 2 else 0.0)
+        plan, why = plan_cartesian(m, spec, ik, d, tgt, topdown_quat(spec, yaw), speed_mps=0.12,
+                                   control_dt=CONTROL_DT, max_duration_s=3.0, settle_ticks=0,
+                                   symmetric_gripper=True)
+        assert plan is not None, why
+        h = ex.submit(plan)
+        while not h.done():
+            ex.tick(d)
+            mujoco.mj_step(m, d, sub)
+        t_fast, p_hist = 0.0, []
+        for k in range(int(2.0 / CONTROL_DT)):
+            ex.tick(d)
+            mujoco.mj_step(m, d, sub)
+            if np.abs(d.qvel[dofs]).max() >= 0.02:
+                t_fast = (k + 1) * CONTROL_DT
+            p_hist.append(spec.tcp_pose_base(m, d)[0].copy())
+        drift = float(np.linalg.norm(p_hist[-1] - p_hist[int(0.5 / CONTROL_DT) - 1]))
+        worst_t, worst_drift, n = max(worst_t, t_fast), max(worst_drift, drift), n + 1
+        assert t_fast < 0.5 and drift < 1e-3, (trial, t_fast, drift)
+    print(f"  {n} moves of 15 cm: joints < 0.02 rad/s within {worst_t:.2f} s (max), TCP drift over the next "
+          f"1.5 s <= {worst_drift * 1000:.2f} mm")
+
+
 def test_scripted_grasps():
     """Top-down grasp, lift by ~15 cm and carry sideways: each graspable object stays in the hand."""
     results = []
@@ -601,7 +713,8 @@ def test_workspace_reachable():
 
 
 ALL = [test_registry, test_robot_conventions, test_model_contract, test_reset_and_settle, test_cameras_render,
-       test_judge_privileged, test_scripted_grasps, test_scripted_pick_place, test_pick_place_with_arc_control,
+       test_judge_privileged, test_bowl_does_not_stay_tipped, test_panda_settles_after_moves,
+       test_scripted_grasps, test_scripted_pick_place, test_pick_place_with_arc_control,
        test_workspace_reachable]
 
 if __name__ == "__main__":

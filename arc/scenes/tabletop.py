@@ -15,7 +15,10 @@ RoboCasa object models are attached unmodified on disk and fixed in code when lo
     body has a realistic total mass (apple ~0.15 kg, bowl ~0.3 kg, ...),
   * optional uniform scale (e.g. the apple is scaled to ~6 cm so it fits the 8 cm gripper with margin),
   * condim 4 (torsional friction) so a pinched object does not pivot around the finger axis, and
-    stiffer contacts with priority over the robot/table geoms (see OBJECT_SOLREF).
+    stiffer contacts with priority over the robot/table geoms (see OBJECT_SOLREF),
+  * bowls: an invisible base disc (group 3) holds half of the mass and widens the collision foot to 0.5 of
+    the half width (ObjectDef.ballast / foot_frac), so a fruit landing on the rim no longer tips the bowl
+    onto its rim for good (the RoboCasa bowl has a narrow foot under a high centre of mass).
 
 Judges are privileged (exact poses + contacts): "in the bowl" = centre within ~0.72 of the bowl radius,
 not touching table/floor, resting on the bowl (or on the other fruit that is itself in the bowl), released
@@ -70,6 +73,11 @@ class ObjectDef:
     mass: float          # kg (realistic)
     scale: float = 1.0   # uniform scale applied to the RoboCasa model
     graspable: bool = True
+    # Base disc: an invisible disc at the bottom centre carrying `ballast` x mass (a bottom-heavy object; 0 = mass
+    # spread over the collision volume only). foot_frac > 0: the disc also collides and has radius
+    # foot_frac x min(half_x, half_y), i.e. it widens the object's effective foot (support polygon).
+    ballast: float = 0.0
+    foot_frac: float = 0.0
 
 
 CATALOG: dict[str, ObjectDef] = {
@@ -80,8 +88,11 @@ CATALOG: dict[str, ObjectDef] = {
     "can": ObjectDef("can", mass=0.20),
     "mug": ObjectDef("mug", mass=0.30, graspable=False),
     "cereal_box": ObjectDef("cereal_box", mass=0.25, graspable=False),
-    "bowl": ObjectDef("bowl", mass=0.30, graspable=False),
-    "bowl_large": ObjectDef("bowl", mass=0.40, scale=1.35, graspable=False),   # fits two fruits
+    # Bowls: bottom-heavy (half the mass in the base disc) with a foot widened from ~0.28 to 0.5 of the half width.
+    # The RoboCasa bowl alone (COM 2.8 cm above a 1.8 cm-radius foot) tipped onto its rim (42 deg) when a fruit
+    # landed on the inner wall and stayed there with the fruit inside; tests/test_scene_tabletop.py::test_bowl_does_not_stay_tipped.
+    "bowl": ObjectDef("bowl", mass=0.30, graspable=False, ballast=0.5, foot_frac=0.5),
+    "bowl_large": ObjectDef("bowl", mass=0.40, scale=1.35, graspable=False, ballast=0.5, foot_frac=0.5),  # 2 fruits
     "plate": ObjectDef("plate", mass=0.35, graspable=False),
 }
 
@@ -92,6 +103,10 @@ OBJECT_CONDIM = 4
 # (0.02, 0.9/0.95) let the pads sink ~4 mm into a grasped object. These give < 0.5 mm.
 OBJECT_SOLREF = [0.01, 1.0]
 OBJECT_SOLIMP = [0.95, 0.99, 0.001, 0.5, 2.0]
+# Ballast disc (see ObjectDef.ballast): radius / half height as fractions of the bbox half extents (the bowl's
+# foot ring has a radius of ~0.28 of its half width, so the disc lies within the foot).
+BALLAST_RADIUS_FRAC = 0.25
+BALLAST_HALF_HEIGHT_FRAC = 0.1
 
 
 def _abs_asset_paths(spec: mujoco.MjSpec) -> None:
@@ -110,7 +125,14 @@ def _is_visual(g) -> bool:
     return g.contype == 0 and g.conaffinity == 0
 
 
-def _load_object_spec(key: str, scale: float, collision_density: float) -> tuple[mujoco.MjSpec, np.ndarray]:
+def _base_disc_geometry(d: ObjectDef, half: np.ndarray) -> tuple[float, float]:
+    """(radius, half height) of the base disc (see ObjectDef) for an object with bbox half extents `half`."""
+    frac = d.foot_frac if d.foot_frac > 0 else BALLAST_RADIUS_FRAC
+    return frac * float(min(half[0], half[1])), BALLAST_HALF_HEIGHT_FRAC * float(half[2])
+
+
+def _load_object_spec(key: str, scale: float, collision_density: float,
+                      ballast_density: float = 0.0) -> tuple[mujoco.MjSpec, np.ndarray]:
     """RoboCasa model.xml -> fixed MjSpec (see module docstring). Returns (spec, bbox half extents)."""
     d = CATALOG[key]
     spec = mujoco.MjSpec.from_file(str(OBJ_DIR / d.folder / "model.xml"))
@@ -140,26 +162,44 @@ def _load_object_spec(key: str, scale: float, collision_density: float) -> tuple
             g.solimp = OBJECT_SOLIMP
     if half is None:
         raise ValueError(f"{key}: model.xml has no reg_bbox geom")
+    if ballast_density > 0.0 or d.foot_frac > 0.0:
+        # hidden group, transparent; bottom flush with the bbox bottom (the bbox is centred on the body origin)
+        r, hh = _base_disc_geometry(d, half)
+        g = body.add_geom(name="base_disc", type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[r, hh, 0.0],
+                          pos=[0.0, 0.0, -float(half[2]) + hh], group=3, rgba=[0.0, 0.0, 0.0, 0.0],
+                          density=ballast_density)
+        if d.foot_frac > 0.0:
+            g.friction = OBJECT_FRICTION
+            g.condim = OBJECT_CONDIM
+            g.priority = 1
+            g.solref = OBJECT_SOLREF
+            g.solimp = OBJECT_SOLIMP
+        else:
+            g.contype = 0
+            g.conaffinity = 0
     return spec, half
 
 
 @functools.lru_cache(maxsize=None)
 def object_info(key: str) -> dict:
-    """Scaled geometry + collision density giving the catalogue mass (cached; compiles the object once)."""
+    """Scaled geometry + densities giving the catalogue mass (cached; compiles the object once).
+    density: collision-geom density; ballast_density: density of the ballast disc (0 = none)."""
     d = CATALOG[key]
     spec, half = _load_object_spec(key, d.scale, 1.0)
     m = spec.compile()
     bid = m.body("object").id
     vol = float(m.body_mass[bid])  # density 1 -> mass == collision volume
-    return dict(half=half, density=d.mass / vol, radius=float(np.hypot(half[0], half[1])),
-                mass=d.mass, graspable=d.graspable)
+    r, hh = _base_disc_geometry(d, half)
+    ballast_density = d.ballast * d.mass / (math.pi * r * r * 2 * hh) if d.ballast > 0 else 0.0
+    return dict(half=half, density=(1.0 - d.ballast) * d.mass / vol, ballast_density=ballast_density,
+                radius=float(np.hypot(half[0], half[1])), mass=d.mass, graspable=d.graspable)
 
 
 def add_object(world: mujoco.MjSpec, name: str, key: str) -> None:
     """Attach catalogue object `key` as free body `name` (inner geometry body `<name>/object`)."""
     info = object_info(key)
     d = CATALOG[key]
-    spec, _ = _load_object_spec(key, d.scale, info["density"])
+    spec, _ = _load_object_spec(key, d.scale, info["density"], info["ballast_density"])
     outer = world.worldbody.add_body(name=name, pos=[0.0, 0.0, 1.0])
     outer.add_freejoint(name=f"{name}/joint")
     outer.add_frame().attach_body(spec.body("object"), f"{name}/", "")

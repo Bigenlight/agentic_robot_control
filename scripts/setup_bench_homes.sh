@@ -5,6 +5,7 @@
 #   .bench/claude_home : CLAUDE_CONFIG_DIR for benchmarked Claude Code (copied .credentials.json,
 #                        .claude.json with onboarding done; the runner adds per-workspace trust entries)
 #   .bench/codex_home  : CODEX_HOME for benchmarked Codex CLI (copied auth.json + minimal config.toml)
+#   .bench/codex_user_home : empty HOME for Codex (with the real HOME, Codex loads ~/.agents/skills)
 #
 # Alternative to copying Claude credentials: run `claude setup-token` once and save the printed long-lived token
 # to .bench/claude_oauth_token (chmod 600); the runner then exports CLAUDE_CODE_OAUTH_TOKEN instead.
@@ -14,8 +15,9 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BENCH="$REPO/.bench"
 CC="$BENCH/claude_home"
 CH="$BENCH/codex_home"
-mkdir -p "$CC" "$CH"
-chmod 700 "$BENCH" "$CC" "$CH"
+CUH="$BENCH/codex_user_home"
+mkdir -p "$CC" "$CH" "$CUH"
+chmod 700 "$BENCH" "$CC" "$CH" "$CUH"
 
 echo "== Claude Code home: $CC"
 if [ -s "$BENCH/claude_oauth_token" ]; then
@@ -65,15 +67,36 @@ else
   echo "   WARNING: no ~/.codex/auth.json: Codex runs will fail (log in with codex first)" >&2
 fi
 cat > "$CH/config.toml" <<'T'
-# Minimal clean config for benchmarked Codex runs (the global ~/.codex config, AGENTS.md, hooks, memories and
-# MCP servers must NOT leak into the benchmark). The runner passes model, effort and the robot MCP server via -c.
+# Minimal clean config for benchmarked Codex runs (the global ~/.codex config, AGENTS.md, hooks, memories,
+# skills, connectors and MCP servers must NOT leak into the benchmark). The runner passes the same isolation
+# settings again on the command line (arc/eval/isolation.py), plus model, effort, sandbox and the robot MCP server.
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
+web_search = "disabled"
+
+[features]
+apps = false               # ChatGPT connectors (Gmail, Calendar, GitHub, Slack, ...) as mcp__codex_apps__* tools
+plugins = false
+image_generation = false
+
+[agents]
+enabled = false            # sub-agent tools (spawn_agent, ...); `features.multi_agent` does not remove them
+
+[skills.bundled]
+enabled = false            # imagegen, openai-docs, skill-creator, skill-installer
 T
 echo "   wrote minimal config.toml"
+echo "== Codex HOME: $CUH (kept empty; hides ~/.agents/skills)"
 CODEX_BIN="${ARC_CODEX_BIN:-/usr/lib/chatgpt/resources/codex}"
 if [ -x "$CODEX_BIN" ]; then
   echo "   codex binary: $CODEX_BIN ($("$CODEX_BIN" --version 2>/dev/null || echo '?'))"
+  echo "   isolation preflight (no API call):"
+  if "$REPO/.venv/bin/python" -m arc.eval preflight --model "${CODEX_PREFLIGHT_MODEL:-gpt-6-luna}" \
+      > "$BENCH/last_codex_preflight.json" 2>&1; then
+    echo "   OK (details: .bench/last_codex_preflight.json)"
+  else
+    echo "   PROBLEM: see .bench/last_codex_preflight.json" >&2
+  fi
 else
   echo "   NOTE: $CODEX_BIN not found; set ARC_CODEX_BIN (the snap build 0.114 is too old for current models)"
 fi

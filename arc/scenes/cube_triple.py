@@ -10,12 +10,15 @@ Source of truth: ogbench 1.2.1 `manipspace/envs/cube_env.py` (CubeEnv, env_type=
   * the five evaluation tasks' init/goal tables, the random permutation of the cube <-> (init, goal)
     assignment, +-1 cm xy jitter and uniform random yaw of each cube at reset (stacked inits: resampled until the
     tower is statically stable, see reset()),
-  * success: every cube within 0.04 m (3-D Euclidean, orientation ignored) of its own goal,
+  * OGBench success: every cube within 0.04 m (3-D Euclidean, orientation ignored) of its own goal (kept as
+    JudgeResult.details["ogbench_success"] and as progress = fraction of cubes within 0.04 m),
   * workspace clip of the effector (OGBench `pinch` site = our TCP): [[0.25,-0.35,0.02],[0.6,0.35,0.35]].
 Differences (on purpose, for an RGB-driven LLM agent): the arm starts at a fixed home pose (TCP straight down at
 (0.30, 0, 0.25)) instead of a random IK pose; ghosts are 4.3 cm, alpha 0.25 (OGBench 4 cm, 0.2) with thin opaque
 same-colour edges so they read as "ghost boxes", and live in geom group 0 (see GHOST_GEOMGROUP); cubes are NOT
-recoloured when they reach their goal (that would leak the privileged judge); softer lights (colours do not
+recoloured when they reach their goal (that would leak the privileged judge); success additionally needs every cube
+released (no contact with any robot body) and at rest (|v| < 0.05 m/s, |w| < 0.5 rad/s), else a cube still held in
+the gripper 3.5 cm above its ghost would count; softer lights (colours do not
 saturate from above); extra agent cameras `top`, `side`, `wrist`; 1280x960 offscreen buffer; znear 1.4 cm.
 """
 from __future__ import annotations
@@ -34,6 +37,10 @@ CUBE_XML = ur.ASSET_DIR / "cube.xml"
 NUM_CUBES = 3
 CUBE_HALF = 0.02
 SUCCESS_DIST = 0.04
+# Our success additionally requires every cube released (no contact with any robot body) and at rest; OGBench's
+# criterion (distance only) would count a cube still held in the gripper at its goal.
+REST_SPEED = 0.05        # m/s, linear speed of each cube
+REST_ANGSPEED = 0.5      # rad/s, angular speed of each cube
 COLOR_NAMES = ("red", "blue", "orange")
 # OGBench ManipSpaceEnv._colors[red, blue, orange]
 CUBE_RGBA = np.array([[0.96, 0.26, 0.33, 1.0],
@@ -70,8 +77,9 @@ TASKS = {
 }
 
 _GHOST_RULE = ("Each translucent (see-through) ghost cube marks where the solid cube of the same colour must end up; "
-               "a cube counts as placed when it sits inside its ghost. Ghosts are only markers with no physical "
-               "presence: the gripper and the cubes pass through them.")
+               "a cube counts as placed when it sits inside its ghost, released (the gripper no longer touches it) "
+               "and resting. Ghosts are only markers with no physical presence: the gripper and the cubes pass "
+               "through them.")
 INSTRUCTIONS = {
     "task1_single_pnp": (
         "Move each coloured cube (red, blue, orange) onto the translucent ghost cube of the same colour. "
@@ -94,7 +102,8 @@ INSTRUCTIONS = {
 }
 FINISH_HINTS = {
     name: "Every solid cube overlaps the translucent ghost of its own colour (resting on the table"
-          + (" or on the cube below it, as the ghosts show)." if name == "task5_stack" else ").")
+          + (" or on the cube below it, as the ghosts show)" if name == "task5_stack" else ")")
+          + " and the gripper has let go of all cubes."
     for name in TASKS
 }
 
@@ -299,46 +308,70 @@ class CubeTripleTask(Task):
         mujoco.mj_forward(model, data)
 
     def judge(self, model: mujoco.MjModel, data: mujoco.MjData) -> JudgeResult:
+        """success = every cube within SUCCESS_DIST of its own goal (OGBench) AND no cube touches any robot body
+        (released) AND every cube is at rest (|v| < REST_SPEED, |w| < REST_ANGSPEED). The speeds are absolute, so
+        a cube resting on a cube that is itself still counts as at rest. progress = fraction of cubes within
+        SUCCESS_DIST of their goals (raw OGBench criterion, also in details["ogbench_success"])."""
         ids = self._get_ids(model)
-        cubes, ok = {}, []
+        touch_robot, touch_gripper = self._cubes_touching_robot(model, data, ids)
+        cubes, at_goal, placed, resting = {}, [], [], []
         for i, color in enumerate(COLOR_NAMES):
             a = ids["cube_qpos_adr"][i]
+            dof = ids["cube_dof_adr"][i]
             pos = data.qpos[a:a + 3]
             goal = data.mocap_pos[ids["ghost_mocap_ids"][i]]
             dist = float(np.linalg.norm(pos - goal))
-            ok.append(dist <= SUCCESS_DIST)
+            speed = float(np.linalg.norm(data.qvel[dof:dof + 3]))
+            angspeed = float(np.linalg.norm(data.qvel[dof + 3:dof + 6]))
+            ok = dist <= SUCCESS_DIST
+            rest = speed < REST_SPEED and angspeed < REST_ANGSPEED
+            released = i not in touch_robot
+            at_goal.append(ok)
+            resting.append(rest)
+            placed.append(ok and rest and released)
             cubes[color] = {"pos": [round(float(v), 4) for v in pos], "goal": [round(float(v), 4) for v in goal],
-                            "dist": round(dist, 4), "at_goal": bool(ok[-1])}
-        touching = self._cubes_touching_gripper(model, data, ids)
-        details = {"cubes": cubes, "success_dist_m": SUCCESS_DIST, "n_at_goal": int(sum(ok)),
-                   "gripper_contact": [COLOR_NAMES[i] for i in touching],
-                   "any_cube_in_gripper_contact": bool(touching)}
-        return JudgeResult(success=bool(all(ok)), progress=float(np.mean(ok)), details=details)
+                            "dist": round(dist, 4), "at_goal": bool(ok), "speed": round(speed, 4),
+                            "angspeed": round(angspeed, 3), "at_rest": bool(rest),
+                            "touching_robot": not released, "placed": bool(placed[-1])}
+        details = {"cubes": cubes, "success_dist_m": SUCCESS_DIST, "n_at_goal": int(sum(at_goal)),
+                   "n_placed": int(sum(placed)), "ogbench_success": bool(all(at_goal)),
+                   "all_at_rest": bool(all(resting)),
+                   "gripper_contact": [COLOR_NAMES[i] for i in touch_gripper],
+                   "robot_contact": [COLOR_NAMES[i] for i in touch_robot],
+                   "any_cube_in_gripper_contact": bool(touch_gripper),
+                   "rest_speed_mps": REST_SPEED, "rest_angspeed_rads": REST_ANGSPEED}
+        return JudgeResult(success=bool(all(placed)), progress=float(np.mean(at_goal)), details=details)
 
     # ---- helpers --------------------------------------------------------------------------------------------
     def _get_ids(self, model: mujoco.MjModel) -> dict:
         if self._ids_model is not model:
             ids = self._robot.ids(model)
-            ids["cube_qpos_adr"] = [int(model.jnt_qposadr[model.joint(f"object_joint_{i}").id]) for i in range(NUM_CUBES)]
+            joints = [model.joint(f"object_joint_{i}").id for i in range(NUM_CUBES)]
+            ids["cube_qpos_adr"] = [int(model.jnt_qposadr[j]) for j in joints]
+            ids["cube_dof_adr"] = [int(model.jnt_dofadr[j]) for j in joints]
             ids["cube_body_ids"] = [model.body(f"object_{i}").id for i in range(NUM_CUBES)]
             ids["ghost_mocap_ids"] = [int(model.body_mocapid[model.body(f"object_target_{i}").id])
                                       for i in range(NUM_CUBES)]
             ids["gripper_body_set"] = set(ids["gripper_body_ids"])
+            prefix = self._robot.robot_body_prefix
+            ids["robot_body_set"] = {b for b in range(model.nbody) if model.body(b).name.startswith(prefix)}
             self._ids, self._ids_model = ids, model
         return self._ids
 
     @staticmethod
-    def _cubes_touching_gripper(model, data, ids) -> list[int]:
-        touching = set()
+    def _cubes_touching_robot(model, data, ids) -> tuple[list[int], list[int]]:
+        """(cubes touching any robot body, cubes touching a gripper body), sorted cube indices."""
+        robot, grip = set(), set()
         cube_of_body = {b: i for i, b in enumerate(ids["cube_body_ids"])}
-        grip = ids["gripper_body_set"]
+        robot_bodies, grip_bodies = ids["robot_body_set"], ids["gripper_body_set"]
         for c in data.contact[:data.ncon]:
             b1, b2 = int(model.geom_bodyid[c.geom1]), int(model.geom_bodyid[c.geom2])
-            if b1 in grip and b2 in cube_of_body:
-                touching.add(cube_of_body[b2])
-            elif b2 in grip and b1 in cube_of_body:
-                touching.add(cube_of_body[b1])
-        return sorted(touching)
+            for cb, other in ((b1, b2), (b2, b1)):
+                if cb in cube_of_body and other in robot_bodies:
+                    robot.add(cube_of_body[cb])
+                    if other in grip_bodies:
+                        grip.add(cube_of_body[cb])
+        return sorted(robot), sorted(grip)
 
 
 for _name in TASKS:
