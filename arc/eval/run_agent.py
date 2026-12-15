@@ -77,6 +77,7 @@ class RunConfig:
     quiet: bool = False
     dry_run: bool = False
     extra_server_args: list[str] = field(default_factory=list)
+    record: bool = False                 # server records <run_dir>/video.mp4 (true time, for people)
 
 
 class RunnerInterrupted(KeyboardInterrupt):
@@ -256,6 +257,9 @@ def build_server_cmd(cfg: RunConfig, seed: int, run_dir: Path, python: str | Non
         cmd.append("--no-viewer")
     if not cfg.realtime:
         cmd.append("--no-realtime")
+    if cfg.record:
+        cmd += ["--record", str(run_dir / "video.mp4"),
+                "--record-title", f"{cfg.client} {cfg.model} ({cfg.effort or '-'})  |  {cfg.task}  seed {seed}"]
     return cmd + list(cfg.extra_server_args)
 
 

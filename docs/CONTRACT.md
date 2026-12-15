@@ -124,8 +124,13 @@ def new_unexpected_contacts(model, data, robot, baseline: set) -> list[dict]
 
 ```
 python -m arc.server --task cube_triple/task2_triple_pnp --seed 0 --profile default \
-    --port 8765 --run-dir runs/<id> [--no-viewer] [--no-realtime]
+    --port 8765 --run-dir runs/<id> [--no-viewer] [--no-realtime] [--record out.mp4 [--record-idle-s S]]
 ```
+- `--record`: people-only MP4 (arc/server/recorder.py): free camera framed on the workspace, caption = current
+  tool call + note, judge verdict at the end; idle footage kept in full (true time) or cut to `--record-idle-s`.
+  `python -m arc.eval run --record` writes `<run_dir>/video.mp4`; `python -m arc.eval.replay <run_dir>` re-sends a
+  finished run's motions to a fresh headless server and writes `<run_dir>/replay.mp4` (outcome mismatches are
+  reported: replays of long contact-rich episodes can diverge).
 - Threads: main thread = physics loop (+ `mujoco.viewer.launch_passive` unless `--no-viewer`); HTTP server
   (`ThreadingHTTPServer`, 127.0.0.1) in a daemon thread; ONE render worker that owns `mujoco.Renderer`
   (use docs/research/env_check.md pattern; glfw backend when the viewer is on, egl when headless).

@@ -327,6 +327,23 @@ def _same_angle(a: float, b: float, tol: float = 1e-3) -> bool:
 
 
 # =============================================================================================== service
+def _caption_of(i: int, name: str, args) -> str:
+    """One-line description of a tool call for the (people-only) video caption."""
+    a = args if isinstance(args, dict) else {}
+    parts = []
+    for k in ("x", "y", "z", "dx", "dy", "dz", "yaw", "dyaw"):
+        v = a.get(k)
+        if isinstance(v, (int, float)) and not (k.startswith("d") and v == 0):
+            parts.append(f"{k}={v:.3f}" if k not in ("yaw", "dyaw") else f"{k}={v:.2f}")
+    for k in ("gripper", "command", "status"):
+        if a.get(k):
+            parts.append(f"{k}={a[k]}")
+    if a.get("guarded"):
+        parts.append("guarded")
+    note = str(a.get("note") or "").strip()
+    return f"#{i} {name}({', '.join(parts)})" + (f"  - {note}" if note else "")
+
+
 class ToolService:
     """Agent tools + episode state for one SimRuntime. Thread-safe; tool calls are serialised."""
 
@@ -379,8 +396,15 @@ class ToolService:
         arrived_in = self.episode.episode_id   # a request queued across an admin reset must not leak into
         t_arrival = time.monotonic()           # the new episode; arrival time for one_motion_per_turn
         with self._call_lock:
+            rec = getattr(self.rt, "recorder", None)
+            if rec is not None and name in TURN_LIMITED_TOOLS | {"go_home", "gripper"}:
+                rec.set_caption(_caption_of(self._call_index + 1, name, args))
             try:
-                return self._call(name, args, arrived_in, t_arrival)
+                status, reply = self._call(name, args, arrived_in, t_arrival)
+                if rec is not None and name == "finish":
+                    text = str(reply.get("text", "")) if isinstance(reply, dict) else ""
+                    rec.set_caption(text.splitlines()[0] if text else "", hold_s=2.5)
+                return status, reply
             finally:
                 if name in TURN_LIMITED_TOOLS:
                     self._last_action_reply_t = time.monotonic()   # the reply leaves right after this

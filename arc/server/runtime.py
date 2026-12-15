@@ -161,6 +161,7 @@ class SimRuntime:
         self.latest_judge: JudgeResult | None = None
         self.judge_hooks: list[Callable[[JudgeResult, float], None]] = []
         self.viewer_target_world: np.ndarray | None = None   # drawn as a small sphere in the viewer
+        self.recorder = None                     # optional arc.server.recorder.VideoRecorder (people only)
         self.reset(seed)
 
     # ------------------------------------------------------------------ locking & state access
@@ -304,7 +305,7 @@ class SimRuntime:
                 centre = 0.5 * (np.asarray(lo, float) + np.asarray(hi, float))
                 centre[2] = self.task.table_height() + 0.08
                 cam = self._viewer.cam
-                cam.lookat[:] = self.robot.base_to_world(self.model, self.data, centre)
+                cam.lookat[:] = self.robot.base_to_world(self.model, self.data, centre)   # data: lock held
                 cam.distance = 1.35
                 cam.azimuth = 180.0
                 cam.elevation = -28.0
@@ -370,6 +371,11 @@ class SimRuntime:
                         self._idle.clear()
                     else:
                         self._idle.set()
+                    if self.recorder is not None:
+                        try:
+                            self.recorder.maybe_capture(d, busy)
+                        except Exception:
+                            self._log_error("recorder")
                 tick += 1
                 if tick % judge_every == 0:
                     self._poll_judge()
@@ -419,10 +425,27 @@ class SimRuntime:
             log.error("error in %s keeps happening; suppressing further tracebacks", where)
 
     # ------------------------------------------------------------------ shutdown
+    def start_recording(self, path, *, idle_hold_s: float | None = None, title: str = "") -> None:
+        """Record an MP4 of the episode from the viewer's initial view (see arc/server/recorder.py)."""
+        from arc.server.recorder import VideoRecorder
+
+        lookat = self._workspace_lookat()
+        self.recorder = VideoRecorder(self.model, path, lookat_world=lookat, idle_hold_s=idle_hold_s, title=title)
+
+    def _workspace_lookat(self) -> np.ndarray:
+        lo, hi = self.task.workspace_bounds()
+        centre = 0.5 * (np.asarray(lo, float) + np.asarray(hi, float))
+        centre[2] = self.task.table_height() + 0.08
+        return np.asarray(self.robot.base_to_world(self.model, self.snapshot(), centre), float)
+
     def close(self) -> None:
-        """Stop motions, the render worker and the viewer. Call after run() returned."""
+        """Stop motions, the render worker, the recorder and the viewer. Call after run() returned."""
         with contextlib.suppress(Exception):
             self.abort_motions()
+        rec, self.recorder = self.recorder, None
+        if rec is not None:
+            with contextlib.suppress(Exception):
+                rec.close()
         with contextlib.suppress(Exception):
             self.renderer.close()
         v = self._viewer

@@ -20,7 +20,7 @@ def _cmd_run(a: argparse.Namespace) -> int:
         codex_sandbox=a.codex_sandbox, allow_unknown_model=a.allow_unknown_model,
         keep_server=a.keep_server, grace_s=a.grace_s, max_turns=a.max_turns,
         runs_dir=Path(a.runs_dir), workspaces_root=Path(a.workspaces_root).expanduser() if a.workspaces_root else None,
-        quiet=a.quiet, dry_run=a.dry_run,
+        quiet=a.quiet, dry_run=a.dry_run, record=a.record,
     )
     old = install_signal_handlers()   # SIGTERM / SIGHUP behave like Ctrl-C
     try:
@@ -109,6 +109,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--profile", default="default", help="harness/profiles/<name>.yaml")
     r.add_argument("--trials", type=int, default=1, help="N episodes with seeds S..S+N-1, sequentially")
     r.add_argument("--no-viewer", action="store_true", help="headless sim (no MuJoCo window)")
+    r.add_argument("--record", action="store_true",
+                   help="record <run_dir>/video.mp4 of the episode in true time (people only; replays of past runs: python -m arc.eval.replay <run_dir>)")
     r.add_argument("--no-realtime", action="store_true", help="do not pace physics at real time")
     r.add_argument("--interactive", action="store_true", help="run the agent TUI in this terminal (watch it think)")
     r.add_argument("--timeout-s", type=float, default=None,

@@ -59,6 +59,10 @@ MODELS="sonnet opus fable" TASKS="cube_triple/task1_single_pnp tabletop/apple_in
 .venv/bin/python -m arc.eval report            # --only-clean: 무결성 위반 제외, --include-invalid: 무효 시도 포함
 # 7) Codex 격리 점검 (API 호출 없음): 모델이 보게 될 도구/스킬/서브에이전트를 렌더링해 확인
 .venv/bin/python -m arc.eval preflight --model gpt-6-luna
+# 8) 영상 (사람용, 에이전트는 못 봄)
+.venv/bin/python -m arc.eval.replay runs/<run_id>     # 끝난 run의 액션을 새 시뮬에 다시 보내 runs/<run_id>/replay.mp4 생성
+                                                      # (모델 호출 없음, 무료. 멈춰 있던 시간은 잘라냄)
+.venv/bin/python -m arc.eval run ... --record         # 실제 run을 실시간 그대로 runs/<run_id>/video.mp4로 녹화
 ```
 
 TUI는 terminal UI, 즉 터미널 안의 대화형 화면을 말한다.

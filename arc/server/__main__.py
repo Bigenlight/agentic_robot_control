@@ -33,6 +33,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--no-viewer", action="store_true", help="headless (EGL rendering, no window)")
     ap.add_argument("--no-realtime", action="store_true",
                     help="run motions as fast as possible (the idle arm is still simulated at real-time pace)")
+    ap.add_argument("--record", default=None, metavar="MP4",
+                    help="also record an MP4 of the episode (for people; the agent never sees it)")
+    ap.add_argument("--record-idle-s", type=float, default=None,
+                    help="keep at most this much idle footage after each motion (default: all, i.e. true time)")
+    ap.add_argument("--record-title", default="", help="text in the video's top bar")
     ap.add_argument("--log-level", default="INFO")
     return ap.parse_args(argv)
 
@@ -88,6 +93,9 @@ def _serve(args: argparse.Namespace, log: logging.Logger) -> int:
              "headless" if args.no_viewer else "viewer", "real-time" if realtime else "fast motions")
     rt = SimRuntime(args.task, seed=args.seed, viewer=not args.no_viewer, realtime=realtime)
     tools = ToolService(rt, profile, trace, task_name=args.task, seed=args.seed)
+    if args.record:
+        rt.start_recording(args.record, idle_hold_s=args.record_idle_s,
+                           title=args.record_title or f"{args.task}  seed {args.seed}")
 
     try:
         httpd = make_server("127.0.0.1", args.port, tools, token, on_shutdown=rt.request_stop)
