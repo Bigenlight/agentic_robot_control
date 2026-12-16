@@ -21,8 +21,9 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BeforeValidator, Field
 
-from arc.harness.client import (NOTE_MIN_LENGTH, PARAM_DOCS, SERVER_INSTRUCTIONS, TOOL_DOCS, SimClient,
-                                SimClientError, reply_text, save_images)
+from arc.harness.client import (NOTE_MIN_LENGTH, PARAM_DOCS, SERVER_INSTRUCTIONS, TILT_MOVE_TO_DOC, TILT_PARAM_DOC,
+                                TILT_SERVER_INSTRUCTIONS, TOOL_DOCS, SimClient, SimClientError, reply_text,
+                                save_images)
 
 log = logging.getLogger("arc.mcp")
 
@@ -164,9 +165,42 @@ def finish(
     return _forward("finish", {"status": status, "note": note})
 
 
+def _move_to_tilt(
+    x: Annotated[float, Field(description=PARAM_DOCS["x"])],
+    y: Annotated[float, Field(description=PARAM_DOCS["y"])],
+    z: Annotated[float, Field(description=PARAM_DOCS["z"])],
+    yaw: Annotated[float | None, Field(description=PARAM_DOCS["yaw"])] = None,
+    tilt: Annotated[float | None, Field(description=TILT_PARAM_DOC)] = None,
+    gripper: Annotated[GripperCmd | None, Field(description=PARAM_DOCS["gripper"])] = None,
+    guarded: Annotated[bool | None, Field(description=PARAM_DOCS["guarded"])] = None,
+    *,
+    note: Note,
+):
+    return _forward("move_to", {"x": x, "y": y, "z": z, "yaw": yaw, "tilt": tilt, "gripper": gripper,
+                                "guarded": guarded, "note": note})
+
+
+def enable_tilt() -> None:
+    """Replace move_to by the variant with `tilt` (only for scenes that allow it)."""
+    mcp.remove_tool("move_to")
+    mcp.add_tool(_move_to_tilt, name="move_to", description=TILT_MOVE_TO_DOC, annotations=ACTION,
+                 structured_output=False)
+    mcp._lowlevel_server.instructions = TILT_SERVER_INSTRUCTIONS
+
+
+def _scene_features() -> list[str]:
+    try:
+        return list(_sim().health(timeout=5.0).get("features") or [])
+    except (SimClientError, ValueError) as e:
+        log.warning("could not read the scene features: %s", e)
+        return []
+
+
 def main() -> None:
     logging.basicConfig(stream=sys.stderr, level=_LOG_LEVEL,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    if "tilt" in _scene_features():
+        enable_tilt()
     mcp.run()   # stdio transport
 
 

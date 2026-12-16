@@ -93,9 +93,6 @@ def _serve(args: argparse.Namespace, log: logging.Logger) -> int:
              "headless" if args.no_viewer else "viewer", "real-time" if realtime else "fast motions")
     rt = SimRuntime(args.task, seed=args.seed, viewer=not args.no_viewer, realtime=realtime)
     tools = ToolService(rt, profile, trace, task_name=args.task, seed=args.seed)
-    if args.record:
-        rt.start_recording(args.record, idle_hold_s=args.record_idle_s,
-                           title=args.record_title or f"{args.task}  seed {args.seed}")
 
     try:
         httpd = make_server("127.0.0.1", args.port, tools, token, on_shutdown=rt.request_stop)
@@ -110,6 +107,11 @@ def _serve(args: argparse.Namespace, log: logging.Logger) -> int:
     P = profile.perception
     rt.render(snap, [tools.cams[lbl].name for lbl in tools.default_cams], P.image_width, P.image_height)
 
+    # GL contexts strictly one after another: render worker (above), recorder, viewer (see VideoRecorder.wait_ready)
+    if args.record:
+        rt.start_recording(args.record, idle_hold_s=args.record_idle_s,
+                           title=args.record_title or f"{args.task}  seed {args.seed}")
+        rt.recorder.wait_ready()
     if not args.no_viewer:
         rt.start_viewer()
     serve_in_thread(httpd)

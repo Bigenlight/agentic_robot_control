@@ -31,12 +31,12 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from arc.control.contacts import gripper_contacts
+from arc.control.contacts import gripper_contacts, is_movable, robot_bodies
 from arc.control.ik import IKSolver
-from arc.control.motion import MotionOutcome, MotionPlan, plan_cartesian, plan_gripper, plan_joint
+from arc.control.motion import MotionOutcome, MotionPlan, plan_cartesian, plan_gripper, plan_joint, quat_angle
 from arc.perception.camera import CameraCalib, calib_text, calibrate, deproject, intersect_plane, project
 from arc.perception.overlay import annotate, png_bytes
-from arc.robots.base import topdown_quat, yaw_of_tcp
+from arc.robots.base import tilted_quat, topdown_quat, yaw_of_tcp, yaw_tilt_of_tcp
 from arc.scenes.base import JudgeResult
 
 from .profile import Profile
@@ -51,6 +51,9 @@ TURN_LIMITED_TOOLS = ACTION_TOOLS | {"finish"}   # profile action.one_motion_per
 
 HOME_JOINT_SPEED = 0.8       # rad/s average joint speed of go_home (min-jerk peak = 1.875x)
 REACHED_TOL_M = 0.01         # "reached target" if the measured TCP ends within this distance
+MAX_TILT_RAD = 1.6         # scenes with Task.allow_tilt: |tilt| limit (a little over pi/2)
+TILT_EPS = 0.05            # below this the hand counts as pointing straight down [rad]
+HAND_HIT_DEPTH_M = 0.002   # tilted poses: robot/table overlap above this is refused before moving
 YAW_REPORT_TOL = 0.05        # report the yaw error when it exceeds this [rad]
 DIST_TOL_M = 1e-6            # tolerance of the per-call distance limit (reject mode)
 CLAMP_SLACK_M = 0.005        # clamp mode: a target at most this much beyond the limit is reached in full
@@ -103,6 +106,9 @@ _SPECS: dict[str, dict[str, P]] = {
     "go_home": {"note": NOTE},
     "finish": {"status": P("choice", True, choices=("success", "give_up")), "note": NOTE},
 }
+
+
+_TILT_SPECS = {"move_to": {"tilt": P("num")}}      # extra parameters in scenes with Task.allow_tilt
 
 
 def _to_float(name: str, v: Any) -> float:
@@ -179,9 +185,9 @@ def _convert(name: str, v: Any, p: P) -> Any:
     raise AssertionError(p.kind)
 
 
-def parse_args(tool: str, args: Any) -> SimpleNamespace:
+def parse_args(tool: str, args: Any, tilt: bool = False) -> SimpleNamespace:
     """Validate and convert raw JSON args against the tool's spec; raises ArgError with an LLM-readable message."""
-    spec = _SPECS[tool]
+    spec = {**_SPECS[tool], **(_TILT_SPECS.get(tool, {}) if tilt else {})}
     if args is None:
         args = {}
     if not isinstance(args, dict):
@@ -211,6 +217,7 @@ class Measured:
     opening: float
     tactile: dict | None   # None when the profile disables tactile feedback
     t_sim: float
+    tilt: float = 0.0      # hand tilt about the closing axis (only measured in scenes that allow it)
 
 
 @dataclass
@@ -331,10 +338,10 @@ def _caption_of(i: int, name: str, args) -> str:
     """One-line description of a tool call for the (people-only) video caption."""
     a = args if isinstance(args, dict) else {}
     parts = []
-    for k in ("x", "y", "z", "dx", "dy", "dz", "yaw", "dyaw"):
+    for k in ("x", "y", "z", "dx", "dy", "dz", "yaw", "dyaw", "tilt"):
         v = a.get(k)
         if isinstance(v, (int, float)) and not (k.startswith("d") and v == 0):
-            parts.append(f"{k}={v:.3f}" if k not in ("yaw", "dyaw") else f"{k}={v:.2f}")
+            parts.append(f"{k}={v:.3f}" if k not in ("yaw", "dyaw", "tilt") else f"{k}={v:.2f}")
     for k in ("gripper", "command", "status"):
         if a.get(k):
             parts.append(f"{k}={a[k]}")
@@ -366,6 +373,9 @@ class ToolService:
         self._arm_dof_adr = list(ids["arm_dof_adr"])
         jw = int(ids["arm_joint_ids"][-1])         # the wrist joint (last arm joint) turns the hand about z
         self._wrist_home = float(self.robot.home_qpos[-1])
+        self.tilt_ok = bool(getattr(self.task, "allow_tilt", False))   # move_to takes `tilt` in this scene
+        self._tilt_cmd = 0.0                                           # last commanded hand tilt
+        self._scratch: mujoco.MjData | None = None                     # collision pre-check of tilted moves
         self._wrist_range = (tuple(float(x) for x in self.model.jnt_range[jw])
                              if self.model.jnt_limited[jw] else None)
         self._depth_hides_markers = bool(self.task.depth_hidden_geomgroups()) and profile.perception.probe == "depth"
@@ -574,9 +584,10 @@ class ToolService:
     def _measure(self, snap: mujoco.MjData) -> Measured:
         pos, R = self.robot.tcp_pose_base(self.model, snap)
         tactile = gripper_contacts(self.model, snap, self.robot) if self.prof.perception.tactile else None
-        return Measured(pos=np.asarray(pos, float), yaw=float(yaw_of_tcp(self.robot, R)),
+        yaw, tilt = yaw_tilt_of_tcp(self.robot, R) if self.tilt_ok else (float(yaw_of_tcp(self.robot, R)), 0.0)
+        return Measured(pos=np.asarray(pos, float), yaw=yaw,
                         opening=float(self.robot.gripper_opening(self.model, snap)), tactile=tactile,
-                        t_sim=float(snap.time))
+                        t_sim=float(snap.time), tilt=tilt)
 
     @staticmethod
     def _fingers_touching(t: dict | None) -> int:
@@ -622,7 +633,8 @@ class ToolService:
     def _state_lines(self, m: Measured, image_labels: list[str] | None = None) -> list[str]:
         b = self._budget()
         lines = [
-            f"TCP (base frame): x={_f(m.pos[0], 3)} y={_f(m.pos[1], 3)} z={_f(m.pos[2], 3)} m, yaw={_f(m.yaw, 2)} rad | "
+            f"TCP (base frame): x={_f(m.pos[0], 3)} y={_f(m.pos[1], 3)} z={_f(m.pos[2], 3)} m, yaw={_f(m.yaw, 2)} rad"
+            f"{f', tilt={_f(m.tilt, 2)} rad' if self.tilt_ok else ''} | "
             f"gripper: {self._gripper_word} ({m.opening:.3f} m) | tactile: {self._tactile_text(m.tactile)}",
             f"Budget: {b['actions_left']}/{b['max_actions']} actions left, {_fmt_wall_left(b['wall_left_s'])} "
             f"wall left, finish attempts left: {b['finish_attempts_left']}",
@@ -639,7 +651,8 @@ class ToolService:
 
     def _state_data(self, m: Measured) -> dict:
         return {"tcp": {"x": round(float(m.pos[0]), 4), "y": round(float(m.pos[1]), 4),
-                        "z": round(float(m.pos[2]), 4), "yaw": round(m.yaw, 4)},
+                        "z": round(float(m.pos[2]), 4), "yaw": round(m.yaw, 4),
+                        **({"tilt": round(m.tilt, 4)} if self.tilt_ok else {})},
                 "gripper": {"state": self._gripper_word, "opening_m": round(m.opening, 4)},
                 "tactile": self._tactile_data(m.tactile), "budget": self._budget(), "t_sim": round(m.t_sim, 3)}
 
@@ -768,12 +781,64 @@ class ToolService:
         lo, hi = self._wrist_range
         return min(q_wrist - lo, hi - q_wrist)
 
-    def _plan_move(self, snap: mujoco.MjData, target: np.ndarray, yaw: float, guarded: bool):
+    def _plan_move(self, snap: mujoco.MjData, target: np.ndarray, yaw: float, guarded: bool, tilt: float = 0.0):
         A = self.prof.action
-        return plan_cartesian(self.model, self.robot, self.ik, snap, target, topdown_quat(self.robot, yaw),
-                              speed_mps=A.tcp_speed_mps, control_dt=self.rt.control_dt,
-                              max_duration_s=A.max_duration_s, settle_ticks=self.settle_ticks,
-                              guarded=guarded, symmetric_gripper=False)
+        quat = tilted_quat(self.robot, yaw, tilt) if tilt else topdown_quat(self.robot, yaw)
+        plan, reason = plan_cartesian(self.model, self.robot, self.ik, snap, target, quat,
+                                      speed_mps=A.tcp_speed_mps, control_dt=self.rt.control_dt,
+                                      max_duration_s=A.max_duration_s, settle_ticks=self.settle_ticks,
+                                      guarded=guarded, symmetric_gripper=False)
+        if plan is not None and self.tilt_ok and abs(tilt) > TILT_EPS:
+            hit = self._arm_hits(snap, plan)
+            if hit:
+                return None, hit
+        return plan, reason
+
+    def _arm_hits(self, snap: mujoco.MjData, plan) -> str:
+        """Tilted hands bring the wrist down to the table: refuse a plan on which the arm or the hand would hit the
+        table, a fixture or the arm itself (robot geometry only; movable objects are NOT checked or mentioned)."""
+        m, rb = self.model, robot_bodies(self.model, self.robot)
+        if self._scratch is None:
+            self._scratch = mujoco.MjData(m)
+        d = self._scratch
+        d.qpos[:] = snap.qpos
+        adr = self.rt.ids["arm_qpos_adr"]
+        n = len(plan.arm_q)
+        for k in sorted({*range(4, n, 5), n - 1}):
+            d.qpos[adr] = plan.arm_q[k]
+            mujoco.mj_fwdPosition(m, d)
+            for c in d.contact[:d.ncon]:
+                if c.dist > -HAND_HIT_DEPTH_M:
+                    continue
+                b1, b2 = int(m.geom_bodyid[c.geom1]), int(m.geom_bodyid[c.geom2])
+                r1, r2 = bool(rb.is_robot[b1]), bool(rb.is_robot[b2])
+                pct = round(100 * (k + 1) / n)
+                if r1 and r2 and (rb.side[b1] < 0 or rb.side[b2] < 0):
+                    return (f"Rejected: with this tilt the arm would hit itself ({pct}% along the move). The robot did "
+                            "not move. Try another yaw, the opposite tilt, or a different place.")
+                rob, other = (b1, b2) if r1 else (b2, b1)
+                if r1 != r2 and not is_movable(m, other) and is_movable(m, rob):
+                    part = "hand" if rb.side[rob] >= 0 else "arm"
+                    return (f"Rejected: with this tilt the {part} would hit the table ({pct}% along the move). The robot "
+                            "did not move. Tilt the opposite way (other sign), turn the yaw, or stay higher.")
+        return ""
+
+    def _tilt_candidates(self, yaw_req: float, tilt_req: float, m: Measured) -> list[tuple[float, float]]:
+        """(yaw, tilt) equivalents of the requested grasp - (yaw + pi, -tilt) is the same one - within the per-call
+        rotation limit of the measured orientation, closest first."""
+        q0 = tilted_quat(self.robot, m.yaw, m.tilt)
+        out = []
+        base = round((m.yaw - yaw_req) / math.pi)
+        for k in (base - 1, base, base + 1):
+            y, t = yaw_req + k * math.pi, tilt_req * (-1) ** k
+            ang = quat_angle(q0, tilted_quat(self.robot, y, t))
+            if ang <= self.prof.action.max_rotation_rad + 1e-6:
+                out.append((ang, y, t))
+        uniq: list[tuple[float, float]] = []
+        for _, y, t in sorted(out):
+            if not any(_same_angle(y, y2) and abs(t - t2) < 1e-6 for y2, t2 in uniq):
+                uniq.append((y, t))
+        return uniq
 
     def _other_way_hint(self, snap: mujoco.MjData, m: Measured, target: np.ndarray, yaw_closest: float,
                         requested: np.ndarray) -> str:
@@ -798,7 +863,7 @@ class ToolService:
         return ""
 
     def _cartesian(self, i: int, tool: str, a: SimpleNamespace, snap: mujoco.MjData, m: Measured,
-                   target: np.ndarray, yaw_req: float) -> Reply:
+                   target: np.ndarray, yaw_req: float, tilt_req: float | None = None) -> Reply:
         """Shared body of move_to / move_by after the target has been computed."""
         A = self.prof.action
         requested = np.asarray(target, float)
@@ -823,7 +888,20 @@ class ToolService:
             target = m.pos + (requested - m.pos) * (A.max_translation_m / dist)
             target = np.clip(target, self.ws_lo, self.ws_hi)
         # 3) yaw: equivalents modulo pi reachable within the per-call rotation limit
-        cands = yaw_candidates(yaw_req, m.yaw, A.max_rotation_rad)
+        if tilt_req is None:        # keep the tilt (the commanded one, so small errors do not add up)
+            tilt_req = self._tilt_cmd if abs(m.tilt - self._tilt_cmd) < TILT_EPS else m.tilt
+        if abs(tilt_req) > MAX_TILT_RAD:
+            return self._reject(i, tool, f"tilt {tilt_req:.2f} rad is outside [-{MAX_TILT_RAD}, {MAX_TILT_RAD}] rad.",
+                                "max_rotation", snap)
+        if self.tilt_ok:
+            cands = self._tilt_candidates(yaw_req, tilt_req, m)
+        else:
+            cands = [(y, 0.0) for y in yaw_candidates(yaw_req, m.yaw, A.max_rotation_rad)]
+        if not cands and (abs(tilt_req) > TILT_EPS or abs(m.tilt) > TILT_EPS):
+            return self._reject(i, tool, (
+                f"the rotation from yaw {m.yaw:.2f}, tilt {m.tilt:.2f} to yaw {yaw_req:.2f}, tilt {tilt_req:.2f} exceeds "
+                f"the limit of {A.max_rotation_rad:.2f} rad per call. Change yaw and tilt in separate calls."),
+                "max_rotation", snap)
         if not cands:
             closest = normalize_yaw(yaw_req, m.yaw)
             dyaw = closest - m.yaw
@@ -835,17 +913,19 @@ class ToolService:
         # 4) IK along the straight-line path for each candidate; keep the one that leaves the wrist joint
         #    nearest its home angle (well inside its range), so repeated rotations do not wind it up
         guarded = A.guarded_default if a.guarded is None else bool(a.guarded)
-        plans = [(y, *self._plan_move(snap, target, y, guarded)) for y in cands]
-        feasible = [(y, p) for y, p, _ in plans if p is not None]
+        plans = [((y, tl), *self._plan_move(snap, target, y, guarded, tl)) for y, tl in cands]
+        feasible = [(yt, p) for yt, p, _ in plans if p is not None]
         if not feasible:
             reason = plans[0][2]
-            hint = self._other_way_hint(snap, m, target, cands[0], requested)
+            hint = ("" if abs(tilt_req) > TILT_EPS or abs(m.tilt) > TILT_EPS
+                    else self._other_way_hint(snap, m, target, cands[0][0], requested))
             return self._reject(i, tool, reason + hint + GO_HOME_HINT, "ik", snap)
 
         def wrist_cost(yp):
             q_w = self._wrist_of(yp[1])
             return (self._wrist_margin(q_w) < WRIST_WARN_MARGIN, abs(q_w - self._wrist_home))
-        yaw_used, plan = min(feasible, key=wrist_cost)
+        (yaw_used, tilt_used), plan = min(feasible, key=wrist_cost)
+        self._tilt_cmd = tilt_used
         wrist_margin = self._wrist_margin(self._wrist_of(plan))
         yaw_alt = not _same_angle(yaw_used, yaw_req)    # differs from the requested value (by pi)
 
@@ -894,8 +974,13 @@ class ToolService:
         err = float(np.linalg.norm(m2.pos - target))
         yaw_err = abs(normalize_yaw(m2.yaw, yaw_used) - yaw_used)
         yaw_txt = f", yaw err {yaw_err:.2f} rad" if yaw_err > YAW_REPORT_TOL else ""
+        if self.tilt_ok and abs(m2.tilt - tilt_used) > YAW_REPORT_TOL:
+            yaw_txt += f", tilt err {abs(m2.tilt - tilt_used):.2f} rad"
         notes = []
-        if yaw_alt:
+        if yaw_alt and abs(tilt_used) > TILT_EPS:
+            notes.append(f"The host used yaw={math.remainder(yaw_used, 2 * math.pi):.2f}, tilt={tilt_used:.2f} rad, the "
+                         f"same grasp as the requested yaw={yaw_req:.2f}, tilt={tilt_req:.2f}.")
+        elif yaw_alt:
             notes.append(f"yaw: the host used {yaw_used:.2f} rad, the equivalent of the requested "
                          f"{yaw_req:.2f} rad (same grasp for a parallel gripper) reachable within the rotation "
                          "limit with the wrist well inside its range.")
@@ -948,6 +1033,7 @@ class ToolService:
         data.update(outcome={"status": st, "sim_time_s": round(t, 3), "pos_err_m": round(err, 4),
                              "target": np.round(target, 4).tolist(), "target_yaw": round(yaw_used, 4),
                              "yaw_flipped_by_pi": yaw_alt, "partial": partial, "settled": settled,
+                             **({"target_tilt": round(tilt_used, 4)} if self.tilt_ok else {}),
                              "requested_target": np.round(requested, 4).tolist() if partial else None,
                              "remaining_m": round(remaining, 4) if partial else None,
                              "contact": None if not outcome.contact else
@@ -1028,11 +1114,21 @@ class ToolService:
             "+x forward (away from the robot), +y to the robot's left, +z up. Metres and radians.",
             "- TCP (tool centre point) = midpoint between the finger pads, not the flange. move_to / move_by "
             "command the TCP.",
-            "- Orientation: top-down grasps only, parameterised by yaw (rad) about +z. yaw = 0: the fingers close "
+            *(["- TILT (only in this scene, it replaces any general rule that the gripper always points straight down): "
+               "move_to also takes tilt (rad), a turn of the hand about the fingers' closing axis. tilt = 0: gripper "
+               "straight down; |tilt| = pi/2: gripper horizontal. At yaw = 0 a positive tilt swings the fingertips "
+               "toward the robot (-x) and puts the wrist on the far side (+x); a negative tilt does the opposite; the "
+               "direction turns with yaw. The TCP stays at the commanded point while the hand turns, and a held object "
+               "turns with the hand. Omit tilt to keep the current one (move_by always keeps it); go_home returns to "
+               "tilt 0. (yaw + pi, -tilt) is the same grasp, and the host may use it. A tilt with which the arm or hand "
+               "would hit the table is refused before moving. The hand is about 0.08 m thick, so a horizontal hand "
+               "needs the TCP about 0.05 m or more above the table."] if self.tilt_ok else []),
+            (("- Yaw (rad) is the rotation about +z. " if self.tilt_ok else
+              "- Orientation: top-down grasps only, parameterised by yaw (rad) about +z. ") + "yaw = 0: the fingers close "
             "along the base Y axis; yaw = +pi/2: they close along X. Yaw is equivalent modulo pi (parallel "
             "gripper): the host uses an equivalent of the requested yaw that is reachable within the per-call yaw "
             "limit, preferring the one that keeps the wrist joint near the middle of its range, and the reply says "
-            "when it used a different equivalent than the value you sent.",
+            "when it used a different equivalent than the value you sent."),
             "- Gripper: \"open\" / \"close\" only (close squeezes until the fingers stop). The opening is reported "
             "in metres between the pads.",
             "- Images: RGB, pixel (u, v) = (column, row), origin top-left. Calibration in the OpenCV convention "
@@ -1050,7 +1146,8 @@ class ToolService:
             "",
             "ACTION LIMITS (per motion call; a rejected request does not move the robot and costs no action)",
             dist_txt,
-            f"- Yaw change at most {A.max_rotation_rad:.2f} rad per call (larger requests are rejected).",
+            f"- {'Rotation (yaw and tilt together)' if self.tilt_ok else 'Yaw change'} at most "
+            f"{A.max_rotation_rad:.2f} rad per call (larger requests are rejected).",
             f"- TCP speed {A.tcp_speed_mps:.2f} m/s (straight line); one motion lasts at most {A.max_duration_s:.1f} s sim. "
             "Each reply is measured after the arm has settled.",
             f"- guarded=true stops a move at the first NEW contact of the gripper (or of a held object) with "
@@ -1161,13 +1258,14 @@ class ToolService:
         if pre:
             return pre
         try:
-            a = parse_args("move_to", args)
+            a = parse_args("move_to", args, tilt=self.tilt_ok)
         except ArgError as e:
             return self._reject(i, "move_to", f"Rejected: bad arguments: {e}.", "bad_args")
         snap = self.rt.snapshot()
         m = self._measure(snap)
         yaw_req = m.yaw if a.yaw is None else a.yaw
-        return self._cartesian(i, "move_to", a, snap, m, np.array([a.x, a.y, a.z]), yaw_req)
+        return self._cartesian(i, "move_to", a, snap, m, np.array([a.x, a.y, a.z]), yaw_req,
+                               getattr(a, "tilt", None))
 
     def _tool_move_by(self, i: int, args: Any) -> Reply:
         pre = self._action_precheck(i, "move_by")
@@ -1222,6 +1320,7 @@ class ToolService:
                           settle_ticks=self.settle_ticks, kind="home")
         self._count_action()
         self.rt.viewer_target_world = None
+        self._tilt_cmd = 0.0
         outcome = self._run_plan(plan)
         settled = self._settle()
         snap2 = self.rt.snapshot()
@@ -1292,7 +1391,8 @@ class ToolService:
 
     # ------------------------------------------------------------------------------------- admin
     def health(self) -> dict:
-        return {"ok": True, "task": self.task_name, "episode_id": self.episode.episode_id}
+        return {"ok": True, "task": self.task_name, "episode_id": self.episode.episode_id,
+                **({"features": ["tilt"]} if self.tilt_ok else {})}
 
     def admin_status(self) -> dict:
         """Privileged episode summary: episode.json fields, live judge (with details), object positions."""
@@ -1327,6 +1427,7 @@ class ToolService:
             with self._state_lock:
                 self._views.clear()
                 self._gripper_word = "open"
+                self._tilt_cmd = 0.0
                 self._last_action_reply_t = None
                 self._last_action_index = 0
                 self._judge_rows = []

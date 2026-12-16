@@ -129,6 +129,20 @@ def topdown_quat(spec: RobotSpec, yaw: float) -> np.ndarray:
     return quat_mul(yaw_quat_wxyz(yaw), spec.tcp_down_quat_wxyz)
 
 
+def tilted_quat(spec: RobotSpec, yaw: float, tilt: float) -> np.ndarray:
+    """TCP orientation (wxyz, base frame): the top-down pose turned by `tilt` about the fingers' closing axis, then by
+    `yaw` about base +z. tilt = 0 is topdown_quat(); at yaw = 0 a positive tilt swings the fingertips towards -x
+    (towards the robot). (yaw + pi, -tilt) is the same grasp for a parallel gripper."""
+    ry = np.array([np.cos(tilt / 2), 0.0, np.sin(tilt / 2), 0.0])
+    return quat_mul(yaw_quat_wxyz(yaw), quat_mul(ry, spec.tcp_down_quat_wxyz))
+
+
+def yaw_tilt_of_tcp(spec: RobotSpec, R_tcp_base: np.ndarray) -> tuple[float, float]:
+    """Inverse of tilted_quat: (yaw in (-pi, pi], tilt in (-pi, pi])."""
+    M = R_tcp_base @ quat_wxyz_to_mat(spec.tcp_down_quat_wxyz).T      # = Rz(yaw) Ry(tilt)
+    return float(np.arctan2(-M[0, 1], M[1, 1])), float(np.arctan2(-M[2, 0], M[2, 2]))
+
+
 def yaw_of_tcp(spec: RobotSpec, R_tcp_base: np.ndarray) -> float:
     """Inverse of topdown_quat for (near) top-down orientations: returns yaw in (-pi, pi]."""
     R0 = quat_wxyz_to_mat(spec.tcp_down_quat_wxyz)

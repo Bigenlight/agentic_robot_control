@@ -12,6 +12,10 @@ The harness is model-independent. The same files go to Claude Code, Codex, or an
 
 The eight tools: `get_task_info`, `observe`, `probe`, `move_to`, `move_by`, `gripper`, `go_home`, `finish`.
 
+Scenes that set `allow_tilt` (the `arch` family) add one parameter, `move_to(..., tilt=)`, so the hand can turn from
+pointing down to horizontal. The MCP server reads this from `/health` when it starts; in all other scenes the parameter
+does not exist and nothing about it is shown.
+
 ## What the agent sees
 - RGB images of the default cameras after every action (others with `observe`), camera calibration, and the robot's own
   state (gripper position, opening, touch). Never object positions or the judge's result before `finish`.

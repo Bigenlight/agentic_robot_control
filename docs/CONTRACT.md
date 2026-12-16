@@ -141,7 +141,7 @@ python -m arc.server --task cube_triple/task2_triple_pnp --seed 0 --profile defa
 - HTTP keep-alive fix from env_check.md (`wbufsize`, flush).
 
 ### 6.1 HTTP protocol
-- `GET /health` → `{"ok": true, "task": str, "episode_id": str}`
+- `GET /health` → `{"ok": true, "task": str, "episode_id": str}` (+ `"features": ["tilt"]` in scenes with `Task.allow_tilt`)
 - `POST /tool/<name>` body = JSON args → `{"ok": bool, "text": str, "images": [{"label": str,
   "png_b64": str}], "data": {...}}`. Agent mistakes (bad args, rejected motion, episode over) return
   200 with `ok=false` and a helpful `text`; HTTP 500 only for real server bugs.
@@ -161,6 +161,10 @@ python -m arc.server --task cube_triple/task2_triple_pnp --seed 0 --profile defa
 | `gripper` | `command: "open"\|"close", note` | run gripper until settled/timeout; report opening + tactile | yes (close = grasp attempt) |
 | `go_home` | `note` | joint-space move to home pose, gripper unchanged | yes |
 | `finish` | `status: "success"\|"give_up", note` | submit claim; judge decides (section 6.4) | no |
+
+`move_to` also takes `tilt: float|null` (rad, turn of the hand about the closing axis; null = keep) in scenes with
+`Task.allow_tilt` (family `arch`). Orientation = Rz(yaw) Ry(tilt) R_down; (yaw + pi, -tilt) is the same grasp. Plans on which
+the tilted arm or hand would hit the table are rejected. Other scenes neither accept nor mention it.
 
 Validation for motion tools, in order, each rejection explained in one line and ending "The robot did not
 move. No action was used.": episode over → one motion per turn (a motion/gripper/go_home/finish arriving

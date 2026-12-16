@@ -123,6 +123,20 @@ PARAM_DOCS = {
     "note": "Required (>= 3 characters): one short sentence on what you see and why you do this (logged).",
 }
 
+# Scenes whose task allows tilting the hand (server /health lists the feature "tilt"): `move_to` gets one more
+# parameter there. Every other scene shows exactly the texts above.
+TILT_PARAM_DOC = (
+    "Hand tilt [rad] about the fingers' closing axis: 0 = gripper straight down, +-pi/2 = gripper horizontal. At yaw = 0 "
+    "a positive tilt swings the fingertips toward the robot (-x) with the wrist on the far side (+x); this direction "
+    "turns with yaw. (yaw + pi, -tilt) is the same grasp; the host may use it and says so. Null = keep the current tilt.")
+TILT_MOVE_TO_DOC = TOOL_DOCS["move_to"].replace(
+    "gripper pointing straight down and rotated by yaw.",
+    "gripper rotated by yaw and, in this scene, optionally tilted away from straight down by `tilt` (a held object turns "
+    "with the hand).")
+TILT_SERVER_INSTRUCTIONS = SERVER_INSTRUCTIONS.replace(
+    "Grasps are top-down; only the yaw about +z is free.",
+    "The gripper points straight down by default; yaw about +z is free and, in this scene, move_to can also tilt the hand.")
+
 NOTE_MIN_LENGTH = 3     # the server rejects shorter notes
 # shown to the agent when the sim server is down: must not invite looking for the simulator
 UNREACHABLE_MSG = "The robot is temporarily unreachable; wait a few seconds and retry; if it persists, stop."

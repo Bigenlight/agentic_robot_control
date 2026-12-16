@@ -54,8 +54,15 @@ class VideoRecorder:
         self._opt.geomgroup[:] = 0
         self._opt.geomgroup[:3] = 1          # what the agent's cameras show (no collision-only geoms)
         self._opt.sitegroup[:] = 0
+        self._ready = threading.Event()      # set once the GL context exists (or could not be created)
         self._thread = threading.Thread(target=self._loop, name="arc-recorder", daemon=True)
         self._thread.start()
+
+    def wait_ready(self, timeout_s: float = 20.0) -> None:
+        """Block until the recorder's GL context exists. With a viewer the contexts are GLFW windows, and GLFW must not
+        be initialised from two threads at once (the process aborts), so the server creates them one after another."""
+        if not self._ready.wait(timeout_s):
+            log.warning("the recorder's GL context is not ready after %.0f s", timeout_s)
 
     # ---------------------------------------------------------------- physics-loop side (cheap)
     def maybe_capture(self, d: mujoco.MjData, busy: bool) -> None:
@@ -97,7 +104,10 @@ class VideoRecorder:
                "-r", str(self.fps), "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23",
                "-preset", "veryfast", "-movflags", "+faststart", str(self.path)]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-        renderer = mujoco.Renderer(self.model, h, w)
+        try:
+            renderer = mujoco.Renderer(self.model, h, w)
+        finally:
+            self._ready.set()
         data = mujoco.MjData(self.model)
         try:
             font = ImageFont.load_default(size=max(14, h // 30))

@@ -207,7 +207,8 @@ def _scene_text(task: str) -> str:
         cams = [{"label": c.label, "description": getattr(c, "description", "")} for c in t.cameras()]
         return json.dumps({"instruction": t.instruction, "max_finish_hint": getattr(t, "max_finish_hint", ""),
                            "robot": [getattr(r, "name", ""), getattr(r, "description", "")], "cameras": cams,
-                           "bounds": t.workspace_bounds(), "table_height": t.table_height()},
+                           "bounds": t.workspace_bounds(), "table_height": t.table_height(),
+                           **({"tilt": True} if t.allow_tilt else {})},
                           sort_keys=True, default=str)
     except Exception as e:  # noqa: BLE001
         p = REPO_ROOT / "arc" / "scenes" / f"{wsmod.task_family(task)}.py"

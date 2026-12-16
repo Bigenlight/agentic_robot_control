@@ -100,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     for k in ("x", "y", "z"):
         sp.add_argument(f"--{k}", type=float, required=True, help=PARAM_DOCS[k])
     sp.add_argument("--yaw", type=float, default=None, help=PARAM_DOCS["yaw"])
+    sp.add_argument("--tilt", type=float, default=None, help=argparse.SUPPRESS)    # see get_task_info where allowed
     motion_extras(sp)
 
     sp = add("move_by")
@@ -142,7 +143,7 @@ def tool_args(ns: argparse.Namespace, ap: argparse.ArgumentParser) -> dict:
         return {"camera": ns.camera, "points": pts, "plane_z": ns.plane_z}
     if t == "move_to":
         return {"x": ns.x, "y": ns.y, "z": ns.z, "yaw": ns.yaw, "gripper": ns.gripper, "guarded": ns.guarded,
-                "note": ns.note}
+                "note": ns.note, **({} if ns.tilt is None else {"tilt": ns.tilt})}
     if t == "move_by":
         return {"dx": ns.dx, "dy": ns.dy, "dz": ns.dz, "dyaw": ns.dyaw, "gripper": ns.gripper,
                 "guarded": ns.guarded, "note": ns.note}

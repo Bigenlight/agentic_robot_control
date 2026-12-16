@@ -36,6 +36,7 @@ class Task(ABC):
     name: str                 # registry key, e.g. "tabletop/apple_in_bowl", "cube_triple/task5_stack"
     instruction: str          # natural-language task given to the agent (no coordinates, no privileged info)
     max_finish_hint: str = "" # optional: what "done" looks like, phrased visually (no numbers)
+    allow_tilt: bool = False  # True: move_to also takes `tilt` (hand no longer limited to top-down) in this scene
 
     @abstractmethod
     def build_model(self) -> mujoco.MjModel:

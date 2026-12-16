@@ -116,6 +116,7 @@ MODELS="<slug1> <slug2>" SEED=0 TRIALS=3 \
 | 이름 | 로봇 | 내용 |
 |---|---|---|
 | `cube_triple/task1_single_pnp` … `task5_stack` | UR5e + Robotiq 2F-85 | OGBench cube-triple 복원판. 빨강/파랑/주황 큐브를 같은 색의 반투명 "ghost" 목표 위치로 옮김 (task5 = 3단 쌓기) |
+| `arch/task1_standing`, `task2_lying` | UR5e + Robotiq 2F-85 | **어려운 과제.** 직사각형 블록 3개로 아치(기둥 2개 + 가로대) 만들기. 목표 표시가 없어 위치와 간격을 직접 정해야 함. task1은 기둥이 서 있고, task2는 셋 다 누워 있어 손을 기울여(`tilt`) 세워야 함 |
 | `tabletop/apple_in_bowl`, `can_on_plate`, `fruits_in_bowl` | Franka Panda | RoboCasa/Objaverse 물체로 하는 pick-and-place |
 
 ## 결과 파일과 지표 (metrics)

@@ -9,6 +9,7 @@ from arc.scenes.base import Task
 _FAMILIES = {
     "tabletop": "arc.scenes.tabletop",
     "cube_triple": "arc.scenes.cube_triple",
+    "arch": "arc.scenes.arch",
 }
 _REGISTRY: dict[str, Callable[[], Task]] = {}
 
