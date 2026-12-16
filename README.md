@@ -5,6 +5,13 @@
 로봇 도구(robot tools)로 이루어진다. 에이전트는 RGB 카메라 이미지만 보고 판단하고, 사람은 그 과정을 MuJoCo 뷰어로 지켜본다.
 모델별로 성공률, 벽시계 시간(wall-clock), 시도 횟수, 도구 호출 수, 토큰과 비용을 비교한다.
 
+**입력은 RGB 이미지다.** 물체 좌표 같은 시뮬레이터 상태는 주지 않는다. 다만 기본 프로파일에는 에이전트가 이미지에서 고른 픽셀의
+3D 위치를 시뮬레이터의 깊이(depth) 값으로 알려 주는 `probe` 도구가 있다(즉 RGB + 고른 지점의 깊이). 깊이 없이 실험하려면
+`--profile strict`를 쓴다(대신 한 번에 5 cm까지만 이동).
+
+- **지금까지의 실험 결과**: [`results/`](results/)
+- **다른 PC에서 실험하기 (Codex 등)**: [아래 절](#다른-pc에서-실험하기-codex-등)
+- 하네스 구성과 다른 에이전트 연결법: [`harness/README.md`](harness/README.md) / 리포를 연 에이전트용 안내: [`AGENTS.md`](AGENTS.md)
 - 인터페이스 계약(단일 기준 문서): [`docs/CONTRACT.md`](docs/CONTRACT.md)
 - 설계 근거 조사: [`docs/research/`](docs/research/) (DexHarness, VIA 등 관련 하네스, 에이전트 CLI 격리, 환경 점검)
 
@@ -34,10 +41,10 @@
 ## 빠른 시작 (quickstart)
 
 ```bash
-cd ~/Downloads/agentic_robot_control
-# 0) 의존성: .venv 이미 있음 (uv sync). 모든 명령은 .venv/bin/python 사용
-# 1) 격리된 에이전트 홈 준비 (한 번만; ~/.claude, ~/.codex는 읽기/복사만 함. 끝에 Codex 격리 점검도 실행)
-scripts/setup_bench_homes.sh
+git clone https://github.com/Bigenlight/agentic_robot_control.git
+cd agentic_robot_control
+# 1) 설치 (한 번만): Python 환경, 시뮬레이션 점검, 격리된 에이전트 홈 준비. git과 uv 필요, 모델 호출 없음
+scripts/setup.sh
 # 2) 태스크 목록
 .venv/bin/python -m arc.eval list-tasks -v
 # 3) 시뮬레이터만 띄워 직접 조작해 보기 (뷰어 창이 뜸)
@@ -56,7 +63,7 @@ scripts/agent_interactive.sh cube_triple/task1_single_pnp sonnet claude
 MODELS="sonnet opus fable" TASKS="cube_triple/task1_single_pnp tabletop/apple_in_bowl" TRIALS=3 \
     scripts/bench_claude.sh            # 모델 × 태스크 × 시도 반복, 끝나면 report 출력
 # 6) 결과 표 (무효 시도는 기본으로 빠짐)
-.venv/bin/python -m arc.eval report            # --only-clean: 무결성 위반 제외, --include-invalid: 무효 시도 포함
+.venv/bin/python -m arc.eval report            # --csv A B: 여러 PC 결과 합치기, --only-clean: 무결성 위반 제외, --include-invalid: 무효 시도 포함
 # 7) Codex 격리 점검 (API 호출 없음): 모델이 보게 될 도구/스킬/서브에이전트를 렌더링해 확인
 .venv/bin/python -m arc.eval preflight --model gpt-6-luna
 # 8) 영상 (사람용, 에이전트는 못 봄)
@@ -66,6 +73,31 @@ MODELS="sonnet opus fable" TASKS="cube_triple/task1_single_pnp tabletop/apple_in
 ```
 
 TUI는 terminal UI, 즉 터미널 안의 대화형 화면을 말한다.
+
+## 다른 PC에서 실험하기 (Codex 등)
+
+Linux(Ubuntu 24.04)에서만 확인했다. `git`, [`uv`](https://docs.astral.sh/uv/), Codex CLI가 필요하고, 영상까지 만들려면 `ffmpeg`도 필요하다.
+
+```bash
+# 1) 설치. 끝에 Codex 로그인 명령을 출력하면 그대로 한 번 실행하고 setup_bench_homes.sh를 다시 실행
+scripts/setup.sh
+scripts/setup_bench_homes.sh          # "isolation: OK"와 이 계정에서 쓸 수 있는 모델 목록이 나와야 함
+# 2) 한 번만 돌려 확인 (뷰어가 뜸)
+.venv/bin/python -m arc.eval run --client codex --model <slug> --effort low --task cube_triple/task1_single_pnp --seed 0
+# 3) 본 실험: results/에 있는 Claude 결과와 같은 과제, 같은 시드
+MODELS="<slug1> <slug2>" SEED=0 TRIALS=3 \
+  TASKS="cube_triple/task2_triple_pnp cube_triple/task4_cycle cube_triple/task5_stack tabletop/apple_in_bowl tabletop/can_on_plate" \
+  scripts/bench_codex.sh
+# 4) 결과를 커밋할 수 있는 폴더로 내보내기 (CSV, 도구 호출 기록, 영상. 인증 정보와 이미지는 제외)
+.venv/bin/python -m arc.eval export --label pc2 --out results/<날짜>_codex_pc2
+# 5) 모든 PC의 결과를 한 표로 비교
+.venv/bin/python -m arc.eval report --csv results/*/results.csv
+```
+
+공정하게 비교하려면:
+- 표의 `harness` 값(에이전트가 보는 모든 내용의 해시)이 같은 행끼리만 비교한다. 다르면 `report`가 경고한다.
+- Codex는 항상 셸을 쓸 수 있다. 같은 조건의 Claude 결과는 `EXTRA="--allow-bash" scripts/bench_claude.sh`로 얻는다.
+- Codex 로그인은 다른 폴더로 복사하지 않는다. 갱신 토큰이 일회용이라 한쪽이 로그아웃된다. 그래서 벤치마크용 홈은 따로 로그인한다.
 
 `arc.eval run`의 주요 옵션: `--client claude|codex`, `--model`, `--effort low`, `--task`, `--seed`, `--profile default|strict`,
 `--trials N`(시드 S..S+N-1을 순서대로 실행), `--no-viewer`, `--interactive`, `--timeout-s`(기본값은 프로파일의
@@ -159,7 +191,7 @@ collab 항목, 추가 thread)도 hard 위반이다. 서브에이전트는 다른
   사용자 전역 `~/.claude/CLAUDE.md`는 로드되지 않는다.
 - **에이전트 환경 변수**(두 클라이언트 공통): 물려받은 `CLAUDE*`(상위 세션의 `CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT=xhigh`,
   `CLAUDE_CODE_*` 등), `ARC_*`, `CODEX_*`, 모델을 바꿔치기하는 `ANTHROPIC_MODEL`/`ANTHROPIC_DEFAULT_*`를 지운 뒤 러너 값만 넣는다.
-- **Codex CLI**: `CODEX_HOME=.bench/codex_home`(auth.json + 최소 config.toml)과 **`HOME=~/.cache/agentic_robot_control/codex_user_home`(빈 폴더, 리포 밖)**.
+- **Codex CLI**: `CODEX_HOME=.bench/codex_home`(전용 로그인 + 최소 config.toml)과 **`HOME=~/.cache/agentic_robot_control/codex_user_home`(빈 폴더, 리포 밖)**.
   실제 HOME을 쓰면 Codex가 `~/.agents/skills`의 개인 스킬 23개를 모든 세션에 노출한다(검증함). 바이너리는
   `/usr/lib/chatgpt/resources/codex`(snap 0.114는 너무 오래됨. `ARC_CODEX_BIN`으로 바꿀 수 있음). 추가 격리 플래그(0.169에서
   `codex debug prompt-input`으로 검증):
@@ -192,7 +224,8 @@ collab 항목, 추가 thread)도 hard 위반이다. 서브에이전트는 다른
   파일로 서버에 넘긴다(`ARC_ADMIN_TOKEN_FILE`). 서버는 시작할 때 읽고 바로 지운다. 그래서 실행 중에는 디스크에도,
   `/proc/<pid>/environ`(같은 사용자의 프로세스가 읽을 수 있는 환경 변수)에도 토큰이 없다. `--keep-server`일 때만 에피소드가
   끝난 뒤 `run_dir/admin_token`에 쓴다. 토큰을 모르는 예전 서버가 직접 `admin_token`을 쓴 경우에는 그 파일을 쓴다.
-- 인증 주의: 복사한 credentials는 원래 로그인과 refresh token을 공유한다. 한쪽이 로그아웃되면
+- 인증 주의: Codex는 벤치마크용 홈에 따로 로그인한다(`setup_bench_homes.sh`가 명령을 알려 준다). Claude는 credentials를 복사하므로
+  원래 로그인과 refresh token을 공유한다. 한쪽이 로그아웃되면
   `scripts/setup_bench_homes.sh`를 다시 실행하거나 `claude setup-token`으로 만든 토큰을 `.bench/claude_oauth_token`에 저장한다.
   `.bench/`는 gitignore되어 있다(자격 증명 포함).
 
@@ -203,10 +236,9 @@ collab 항목, 추가 thread)도 hard 위반이다. 서브에이전트는 다른
 MODELS="<slug1> <slug2>" TRIALS=3 scripts/bench_codex.sh
 .venv/bin/python -m arc.eval run --client codex --model <slug> --interactive --task tabletop/apple_in_bowl
 ```
-- **모델 slug(모델 식별 문자열)**: 2026-12-15 기준 이 ChatGPT 로그인에서 쓸 수 있는 slug는 `gpt-6-luna`, `gpt-5.6-luna`(목록에
-  보임), `gpt-5.6-terra`, `gpt-reserve`, `codex-auto-review`(숨김)이다(`codex debug models`). `gpt-6-luna`는 실제 실행으로 확인했다.
-  0.169 바이너리 안에는 `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-astra`라는 이름도 있지만, 각각 한 번씩 호출해 보니 모두
-  "The '<slug>' model is not supported when using Codex with a ChatGPT account"로 거부되었다(이 로그인에는 제공되지 않음).
+- **모델 slug(모델 식별 문자열)**: 쓸 수 있는 모델은 계정과 시점에 따라 다르다. 2026-12-15에는 한 ChatGPT 로그인에서 `gpt-6-luna`,
+  `gpt-5.6-luna`, `gpt-5.6-terra`만 되고 `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-astra`는 "not supported when using Codex with a
+  ChatGPT account"로 거부되었다. 12-16에는 같은 계정의 목록에 sol과 astra도 나타났지만, 실제로 응답하는지는 아직 확인하지 못했다.
   러너는 목록에 없는 slug를 서버를 띄우기 전에 거절한다(`--allow-unknown-model`로 무시 가능). 지금 쓸 수 있는 목록은
   `python -m arc.eval preflight`의 `available_models`로 볼 수 있다.
 - Codex는 비용 필드가 없어 `cost_usd`가 비고, 토큰과 벽시계 시간만 기록된다. 셸 도구는 끌 수 없어서(`capabilities=files+shell`)
@@ -228,4 +260,4 @@ MODELS="<slug1> <slug2>" TRIALS=3 scripts/bench_codex.sh
   `for f in tests/test_*.py; do MUJOCO_GL=egl .venv/bin/python "$f" || break; done`
 - 레이아웃: `arc/server`(시뮬레이터 서버), `arc/control`(IK와 모션), `arc/scenes` + `assets/`(태스크),
   `arc/robots`, `arc/perception`(카메라 보정, 오버레이), `arc/harness`(MCP와 CLI 클라이언트), `arc/eval`(러너, 로그 파싱, 리포트),
-  `harness/`(template, tasks, profiles), `scripts/`, `runs/`(결과, gitignore됨).
+  `harness/`(template, tasks, profiles), `scripts/`, `runs/`(이 PC의 원본 결과, gitignore됨), `results/`(내보내서 커밋한 결과).

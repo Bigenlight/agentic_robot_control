@@ -53,7 +53,7 @@ CODEX_SUBAGENT_TOOLS = {"spawn_agent", "followup_task", "send_message", "wait_ag
 CODEX_SUBAGENT_ITEM = re.compile(r"collab|sub_?agent|spawn", re.I)
 # Text of agent/API failures that make a trial invalid (not the agent's fault / no real attempt).
 API_ERROR_PATTERN = re.compile(
-    r"not logged in|please run /login|invalid api key|authentication|unauthori[sz]ed|\b40[13]\b|rate.?limit|"
+    r"not logged in|please run /login|sign in again|token could not be refreshed|invalid api key|authentication|unauthori[sz]ed|\b40[13]\b|rate.?limit|"
     r"usage limit|quota|overloaded|\b529\b|credit balance|not supported when using codex|requires a newer version|"
     r"model metadata for .* not found|unknown model|model .*does not exist|stream disconnected|internal server error|"
     r"api error|connection (refused|reset|error)", re.I)

@@ -4,12 +4,17 @@
 #
 #   .bench/claude_home : CLAUDE_CONFIG_DIR for benchmarked Claude Code (copied .credentials.json,
 #                        .claude.json with onboarding done; the runner adds per-workspace trust entries)
-#   .bench/codex_home  : CODEX_HOME for benchmarked Codex CLI (copied auth.json + minimal config.toml)
-#   ~/.cache/agentic_robot_control/codex_user_home : empty HOME for Codex (outside the repo) (with the real HOME, Codex loads ~/.agents/skills)
+#   .bench/codex_home  : CODEX_HOME for benchmarked Codex CLI (its OWN login + minimal config.toml)
+#   ~/.cache/agentic_robot_control/codex_user_home : empty HOME for Codex (outside the repo;
+#                        with the real HOME, Codex loads ~/.agents/skills)
 #
 # Alternative to copying Claude credentials: run `claude setup-token` once and save the printed long-lived token
 # to .bench/claude_oauth_token (chmod 600); the runner then exports CLAUDE_CODE_OAUTH_TOKEN instead.
-# Re-run this script whenever a benchmarked agent reports "Not logged in".
+# Re-run this script whenever a benchmarked agent reports "Not logged in". Existing benchmark logins are kept.
+#
+# Why Codex logs in separately: Codex refresh tokens are single-use. Two copies of one login invalidate each other
+# as soon as one of them refreshes (it happened here: the main login had to be renewed). COPY_CODEX_LOGIN=1 copies
+# ~/.codex/auth.json anyway; safe only for API-key logins.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BENCH="$REPO/.bench"
@@ -23,6 +28,17 @@ echo "== Claude Code home: $CC"
 if [ -s "$BENCH/claude_oauth_token" ]; then
   chmod 600 "$BENCH/claude_oauth_token"
   echo "   using .bench/claude_oauth_token (CLAUDE_CODE_OAUTH_TOKEN); credentials are NOT copied"
+elif [ -f "$CC/.credentials.json" ] && python3 - "$CC/.credentials.json" "$HOME/.claude/.credentials.json" <<'PY0'
+import json, sys
+def expires(p):
+    try:
+        return json.load(open(p))["claudeAiOauth"]["expiresAt"]
+    except Exception:
+        return 0
+sys.exit(0 if expires(sys.argv[1]) > expires(sys.argv[2]) else 1)   # the benchmark copy was refreshed later: keep it
+PY0
+then
+  echo "   kept the existing benchmark credentials (newer than ~/.claude)"
 elif [ -f "$HOME/.claude/.credentials.json" ]; then
   cp "$HOME/.claude/.credentials.json" "$CC/.credentials.json"
   chmod 600 "$CC/.credentials.json"
@@ -59,12 +75,12 @@ print("   wrote .claude.json (onboarding done) and settings.json")
 PY
 
 echo "== Codex home: $CH"
-if [ -f "$HOME/.codex/auth.json" ]; then
+if [ -f "$CH/auth.json" ]; then
+  echo "   kept the existing benchmark login"
+elif [ "${COPY_CODEX_LOGIN:-0}" = "1" ] && [ -f "$HOME/.codex/auth.json" ]; then
   cp "$HOME/.codex/auth.json" "$CH/auth.json"
   chmod 600 "$CH/auth.json"
-  echo "   copied ~/.codex/auth.json (same refresh-token caveat as above)"
-else
-  echo "   WARNING: no ~/.codex/auth.json: Codex runs will fail (log in with codex first)" >&2
+  echo "   copied ~/.codex/auth.json (CAUTION: with a ChatGPT login, one of the two copies will get logged out)"
 fi
 cat > "$CH/config.toml" <<'T'
 # Minimal clean config for benchmarked Codex runs (the global ~/.codex config, AGENTS.md, hooks, memories,
@@ -87,17 +103,28 @@ enabled = false            # imagegen, openai-docs, skill-creator, skill-install
 T
 echo "   wrote minimal config.toml"
 echo "== Codex HOME: $CUH (kept empty; hides ~/.agents/skills)"
-CODEX_BIN="${ARC_CODEX_BIN:-/usr/lib/chatgpt/resources/codex}"
-if [ -x "$CODEX_BIN" ]; then
+# Same lookup as the runner: ARC_CODEX_BIN, the ChatGPT desktop bundle, then `codex` on PATH.
+CODEX_BIN="$("$REPO/.venv/bin/python" -c 'from arc.eval import isolation; print(isolation.codex_bin())' 2>/dev/null || true)"
+if [ -z "$CODEX_BIN" ]; then
+  echo "   NOTE: no codex binary found; install Codex (npm i -g @openai/codex) or set ARC_CODEX_BIN"
+elif [ ! -f "$CH/auth.json" ]; then
+  echo "   codex binary: $CODEX_BIN"
+  echo "   NOT LOGGED IN. Run this once, then run this script again:"
+  echo "     CODEX_HOME=\"$CH\" \"$CODEX_BIN\" login"
+  echo "   (API key instead: printenv OPENAI_API_KEY | CODEX_HOME=\"$CH\" \"$CODEX_BIN\" login --with-api-key)"
+else
   echo "   codex binary: $CODEX_BIN ($("$CODEX_BIN" --version 2>/dev/null || echo '?'))"
   echo "   isolation preflight (no API call):"
-  if "$REPO/.venv/bin/python" -m arc.eval preflight --model "${CODEX_PREFLIGHT_MODEL:-gpt-6-luna}" \
-      > "$BENCH/last_codex_preflight.json" 2>&1; then
-    echo "   OK (details: .bench/last_codex_preflight.json)"
-  else
-    echo "   PROBLEM: see .bench/last_codex_preflight.json" >&2
-  fi
-else
-  echo "   NOTE: $CODEX_BIN not found; set ARC_CODEX_BIN (the snap build 0.114 is too old for current models)"
+  "$REPO/.venv/bin/python" -m arc.eval preflight --model "${CODEX_PREFLIGHT_MODEL:-gpt-6-luna}" \
+      > "$BENCH/last_codex_preflight.json" 2>&1 || true
+  python3 - "$BENCH/last_codex_preflight.json" <<'PY2'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except ValueError:
+    print("   PROBLEM: preflight did not finish, see", sys.argv[1]); sys.exit(0)
+print("   isolation:", "OK" if d.get("isolation_ok") else f"PROBLEM {d.get('problems')}")
+print("   models this login can use:", ", ".join(d.get("available_models") or []) or "none")
+PY2
 fi
 echo "done. .bench/ is gitignored; it holds credentials - do not share it."

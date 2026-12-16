@@ -1,4 +1,4 @@
-"""CLI: python -m arc.eval {run, report, list-tasks, preflight}. See README.md and docs/CONTRACT.md section 8."""
+"""CLI: python -m arc.eval {run, report, export, list-tasks, preflight}. See README.md and docs/CONTRACT.md section 8."""
 from __future__ import annotations
 
 import argparse
@@ -40,8 +40,19 @@ def _cmd_run(a: argparse.Namespace) -> int:
 
 def _cmd_report(a: argparse.Namespace) -> int:
     from arc.eval.report import report
-    print(report(Path(a.csv), only_clean=a.only_clean, exclude_interactive=a.exclude_interactive,
+    print(report([Path(p) for p in a.csv], only_clean=a.only_clean, exclude_interactive=a.exclude_interactive,
                  include_invalid=a.include_invalid))
+    return 0
+
+
+def _cmd_export(a: argparse.Namespace) -> int:
+    from arc.eval.export import export
+    try:
+        res = export(Path(a.runs_dir), Path(a.out), a.label, a.runs, videos=not a.no_videos)
+    except ValueError as e:
+        print(f"arc.eval export: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(res, indent=2))
     return 0
 
 
@@ -133,12 +144,21 @@ def main(argv: list[str] | None = None) -> int:
     r.set_defaults(func=_cmd_run)
 
     rp = sub.add_parser("report", help="summary table from runs/results.csv")
-    rp.add_argument("--csv", default=str(REPO_ROOT / "runs" / "results.csv"))
+    rp.add_argument("--csv", nargs="+", default=[str(REPO_ROOT / "runs" / "results.csv")],
+                    help="one or more CSVs, e.g. runs/results.csv results/*/results.csv")
     rp.add_argument("--only-clean", action="store_true", help="skip trials with hard integrity flags")
     rp.add_argument("--exclude-interactive", action="store_true")
     rp.add_argument("--include-invalid", action="store_true",
                     help="also count invalid trials (interrupted, server died, API/login error, no tool call)")
     rp.set_defaults(func=_cmd_report)
+
+    ex = sub.add_parser("export", help="copy finished runs (CSV, traces, videos) into a folder that can be committed")
+    ex.add_argument("--label", required=True, help="name of this machine / setup (the `host` column)")
+    ex.add_argument("--out", required=True, help="e.g. results/2026-12-20_codex_labpc")
+    ex.add_argument("--runs", nargs="+", default=None, metavar="RUN_ID", help="default: every run in results.csv")
+    ex.add_argument("--no-videos", action="store_true")
+    ex.add_argument("--runs-dir", default=str(REPO_ROOT / "runs"))
+    ex.set_defaults(func=_cmd_export)
 
     pf = sub.add_parser("preflight", help="Codex isolation check (no API call): visible tools/skills/sub-agents")
     pf.add_argument("--model", default="gpt-6-luna", help="Codex model slug")

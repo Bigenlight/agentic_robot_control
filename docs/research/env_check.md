@@ -3,7 +3,7 @@
 Machine: Linux, RTX 3060 (driver 595.99), `DISPLAY=:1` (GNOME/mutter X11), system Python 3.12.3.
 
 ## 1. Environment (uv, reproducible)
-`/home/theo_lab/Downloads/agentic_robot_control/pyproject.toml` + `uv.lock` + `.venv` (Python 3.12). Created with
+`~/Downloads/agentic_robot_control/pyproject.toml` + `uv.lock` + `.venv` (Python 3.12). Created with
 `uv venv --python 3.12 .venv && uv add mujoco numpy pillow mcp pyyaml`; recreate with `uv sync`.
 Run things with `.venv/bin/python` (or `uv run`).
 

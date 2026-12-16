@@ -8,16 +8,16 @@
 
   <asset>
     <texture type="skybox" builtin="gradient" rgb1="0.75 0.85 0.95" rgb2="0.3 0.35 0.4" width="512" height="512"/>
-    <texture name="tex_floor" type="2d" file="/home/theo_lab/robocasa/robocasa/models/assets/textures/tiles/white_tiles.png"/>
+    <texture name="tex_floor" type="2d" file="~/robocasa/robocasa/models/assets/textures/tiles/white_tiles.png"/>
     <material name="mat_floor" texture="tex_floor" texrepeat="6 6" reflectance="0.1"/>
-    <texture name="tex_table" type="2d" file="/home/theo_lab/robocasa/robocasa/models/assets/textures/wood/light_wood_planks.png"/>
+    <texture name="tex_table" type="2d" file="~/robocasa/robocasa/models/assets/textures/wood/light_wood_planks.png"/>
     <material name="mat_table" texture="tex_table" texrepeat="2 2" specular="0.2"/>
 
     <!-- sub-models: each resolves its OWN relative mesh/texture paths from its own file location -->
-    <model name="panda_model" file="/home/theo_lab/workspace/mujoco_menagerie/franka_emika_panda/panda.xml"/>
-    <model name="apple_model" file="/home/theo_lab/robocasa/robocasa/models/assets/objects/objaverse/apple/apple_22/model.xml"/>
-    <model name="banana_model" file="/home/theo_lab/robocasa/robocasa/models/assets/objects/objaverse/banana/banana_6/model.xml"/>
-    <model name="mug_model" file="/home/theo_lab/robocasa/robocasa/models/assets/objects/objaverse/mug/mug_9/model.xml"/>
+    <model name="panda_model" file="~/workspace/mujoco_menagerie/franka_emika_panda/panda.xml"/>
+    <model name="apple_model" file="~/robocasa/robocasa/models/assets/objects/objaverse/apple/apple_22/model.xml"/>
+    <model name="banana_model" file="~/robocasa/robocasa/models/assets/objects/objaverse/banana/banana_6/model.xml"/>
+    <model name="mug_model" file="~/robocasa/robocasa/models/assets/objects/objaverse/mug/mug_9/model.xml"/>
   </asset>
 
   <worldbody>

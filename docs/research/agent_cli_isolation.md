@@ -49,7 +49,7 @@ Residual in clean mode: built-in plugins (`cc-plugin-*`, harmless), anthropic-sk
 
 ### 1.3 Clean config dir setup (do once; keep OUTSIDE /tmp, gitignored)
 ```bash
-REPO=/home/theo_lab/Downloads/agentic_robot_control
+REPO=~/Downloads/agentic_robot_control
 CC=$REPO/.bench/claude_home
 mkdir -p "$CC"
 cp ~/.claude/.credentials.json "$CC/" && chmod 600 "$CC/.credentials.json"
@@ -65,7 +65,7 @@ PY
 
 ### 1.4 (a) Clean benchmark run, per model at low effort
 ```bash
-REPO=/home/theo_lab/Downloads/agentic_robot_control
+REPO=~/Downloads/agentic_robot_control
 cd "$REPO"
 MODEL=sonnet   # opus | fable
 RUN=$REPO/runs/claude_${MODEL}_$(date +%Y%m%d_%H%M%S); mkdir -p "$RUN"
@@ -85,7 +85,7 @@ Notes: the harness instructions live in `$REPO/CLAUDE.md` (project file, auto-lo
 
 ### 1.5 (c) Interactive, user watching [D, TUI not run]
 ```bash
-cd /home/theo_lab/Downloads/agentic_robot_control
+cd ~/Downloads/agentic_robot_control
 CLAUDE_CONFIG_DIR=$PWD/.bench/claude_home CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
 CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1 \
 claude --model sonnet --effort low --strict-mcp-config --mcp-config .mcp.json \
@@ -111,7 +111,7 @@ So both paths work: simplest harness = sim writes PNGs to disk and the agent use
 
 ### 3.2 Clean CODEX_HOME setup (keep OUTSIDE /tmp: codex refuses to create helper binaries under /tmp and warns [V])
 ```bash
-REPO=/home/theo_lab/Downloads/agentic_robot_control
+REPO=~/Downloads/agentic_robot_control
 CH=$REPO/.bench/codex_home
 mkdir -p "$CH" && cp ~/.codex/auth.json "$CH/" && chmod 600 "$CH/auth.json"
 cat > "$CH/config.toml" <<'T'
@@ -123,7 +123,7 @@ Do NOT edit `~/.codex/config.toml`. Note the user's global config sets `service_
 
 ### 3.3 (b) Clean Codex benchmark run
 ```bash
-REPO=/home/theo_lab/Downloads/agentic_robot_control
+REPO=~/Downloads/agentic_robot_control
 CX=/usr/lib/chatgpt/resources/codex        # 0.169.0-alpha; snap 0.114.0 is too old [V]
 cd "$REPO"; MODEL=gpt-6-luna               # replace with the real "sol"/"astra" slug once known
 RUN=$REPO/runs/codex_${MODEL}_$(date +%Y%m%d_%H%M%S); mkdir -p "$RUN"
@@ -140,7 +140,7 @@ CODEX_HOME=$REPO/.bench/codex_home /usr/bin/time -v timeout 1800 "$CX" exec \
 
 ### 3.4 Interactive (user watching) [D, TUI not run]
 ```bash
-cd /home/theo_lab/Downloads/agentic_robot_control
+cd ~/Downloads/agentic_robot_control
 CODEX_HOME=$PWD/.bench/codex_home /usr/lib/chatgpt/resources/codex \
   -m gpt-6-luna -c model_reasoning_effort=low \
   -c 'mcp_servers.sim.command="uv"' -c 'mcp_servers.sim.args=["run","python","-m","sim_mcp"]' \

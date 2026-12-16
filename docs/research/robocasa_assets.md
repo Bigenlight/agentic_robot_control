@@ -1,6 +1,6 @@
 # RoboCasa asset reuse for agentic_robot_control (research notes)
 
-Date 2026-12-15. All paths absolute. `RC` = `/home/theo_lab/robocasa/robocasa/models/assets`.
+Date 2026-12-15. All paths absolute. `RC` = `~/robocasa/robocasa/models/assets`.
 Env used for tests: `~/miniconda3/envs/robocasa/bin/python` (mujoco 3.3.1), `MUJOCO_GL=egl`.
 
 ## 1. Object assets
@@ -65,7 +65,7 @@ Suggested defaults: table top `RC/textures/wood/light_wood_planks.png` (texrepea
 
 ## 3. Robot: robosuite Panda vs mujoco_menagerie Panda
 
-| | robosuite 1.5.2 (`.../robosuite/models/assets/robots/panda/robot.xml` + `grippers/panda_gripper.xml`) | menagerie `/home/theo_lab/workspace/mujoco_menagerie/franka_emika_panda/panda.xml` |
+| | robosuite 1.5.2 (`.../robosuite/models/assets/robots/panda/robot.xml` + `grippers/panda_gripper.xml`) | menagerie `~/workspace/mujoco_menagerie/franka_emika_panda/panda.xml` |
 |---|---|---|
 | arm actuators | 7 raw torque `<motor>`, ctrlrange +-80 (j6/j7 +-12); needs an external controller (OSC / joint impedance) | 7 `<general>` **position servos** (kp 4500/4500/3500/3500/2000x3, kv implied by biasprm), ctrl = joint angle in rad, ctrlrange = joint limits, forcerange 87 (12 for j5-7). Directly driveable, ideal for IK + position targets |
 | gripper | separate file; 2 `<position>` actuators (kp 1000, force +-20), finger1 ctrl 0..0.04, finger2 ctrl -0.04..0; damping 100, armature 1, frictionloss 1 | single `actuator8` on a fixed **tendon `split`** (mean of both finger slides), ctrlrange 0..255 -> 0..0.04 m per finger (gain 0.01568 = 100*0.04/255... i.e. 255 = open, 0 = closed), forcerange +-100, plus an equality constraint tying the fingers (symmetric motion). One scalar open/close command |
@@ -77,14 +77,14 @@ Suggested defaults: table top `RC/textures/wood/light_wood_planks.png` (texrepea
 
 **Recommendation: menagerie `franka_emika_panda/panda.xml`.** It is standalone, position-controlled (matches an agent that outputs target joints or Cartesian targets via IK), and the gripper is a single 0-255 scalar. Caveats: `ctrl[7]=255` means open (inverse of what many assume; 0 = closed); with `ctrl=255` finger qpos sits at 0.04 each (8 cm opening); the `hand` body is rotated -45 deg about z (`quat="0.9238795 0 0 -0.3826834"`), so the fingers open along the hand's y axis; the tool point is ~0.1034 m below `hand` origin (finger body z=0.0584 + pad ~0.045). The default grip force is 100 N max; the full-body mass of objects with the density quirk above can slip, so fix masses. Keep `timestep` <= 0.002 (used 0.002 in the test).
 
-Also available: `franka_fr3`, `franka_fr3_v2`, `robotiq_2f85` / `robotiq_2f85_v4` (for a Panda/FR3 + Robotiq swap) in `/home/theo_lab/workspace/mujoco_menagerie/`.
+Also available: `franka_fr3`, `franka_fr3_v2`, `robotiq_2f85` / `robotiq_2f85_v4` (for a Panda/FR3 + Robotiq swap) in `~/workspace/mujoco_menagerie/`.
 
 ## 4. Tested pure-mujoco scene (works)
 
 Files (in this repo):
-- `/home/theo_lab/Downloads/agentic_robot_control/docs/research/robocasa_assets_test_scene.xml`
-- `/home/theo_lab/Downloads/agentic_robot_control/docs/research/robocasa_assets_test_run.py`
-- render: `/home/theo_lab/Downloads/agentic_robot_control/docs/research/robocasa_assets_test_render.png`
+- `~/Downloads/agentic_robot_control/docs/research/robocasa_assets_test_scene.xml`
+- `~/Downloads/agentic_robot_control/docs/research/robocasa_assets_test_run.py`
+- render: `~/Downloads/agentic_robot_control/docs/research/robocasa_assets_test_render.png`
 
 Result: loads with mujoco 3.3.1 (19 bodies, 128 geoms, 103 meshes, nu=8); 500 steps stable (apple z 0.434, banana z 0.415 settle on the table; home pose holds, qpos matches keyframe). EGL offscreen 960x720 render shows wood table, textured apple/banana/mug and the Panda.
 
@@ -93,8 +93,8 @@ Result: loads with mujoco 3.3.1 (19 bodies, 128 geoms, 103 meshes, nu=8); 500 st
 ```xml
 <asset>
   <!-- each sub-model resolves ITS OWN relative paths (meshdir, visual/..., collision/...) from its own file location -->
-  <model name="panda_model" file="/home/theo_lab/workspace/mujoco_menagerie/franka_emika_panda/panda.xml"/>
-  <model name="apple_model" file="/home/theo_lab/robocasa/robocasa/models/assets/objects/objaverse/apple/apple_22/model.xml"/>
+  <model name="panda_model" file="~/workspace/mujoco_menagerie/franka_emika_panda/panda.xml"/>
+  <model name="apple_model" file="~/robocasa/robocasa/models/assets/objects/objaverse/apple/apple_22/model.xml"/>
   <model name="banana_model" file=".../objaverse/banana/banana_6/model.xml"/>
   <model name="mug_model"   file=".../objaverse/mug/mug_9/model.xml"/>
 </asset>
@@ -124,7 +124,7 @@ Result: loads with mujoco 3.3.1 (19 bodies, 128 geoms, 103 meshes, nu=8); 500 st
 6. Floor tile looked white-ish at distance (texrepeat 6 6 on a 3x3 plane with a bright tile); pick `flat/` or a darker tile if you want contrast.
 
 ## 5. Licensing
-- `/home/theo_lab/robocasa/README.md` (section License): code MIT, "Assets and Datasets: CC BY 4.0" (https://creativecommons.org/licenses/by/4.0/). `/home/theo_lab/robocasa/LICENSE`: MIT, (c) 2026 the RoboCasa Team; also notes it includes partial MuJoCo implementation (Apache-2.0).
+- `~/robocasa/README.md` (section License): code MIT, "Assets and Datasets: CC BY 4.0" (https://creativecommons.org/licenses/by/4.0/). `~/robocasa/LICENSE`: MIT, (c) 2026 the RoboCasa Team; also notes it includes partial MuJoCo implementation (Apache-2.0).
 - `RC/objects/README.md` only points to the NVIDIA HuggingFace dataset page (`nvidia/PhysicalAI-Robotics-Manipulation-Objects-Kitchen-MJCF`); there is no per-object license file or per-object author attribution locally (only `genai_final.mp4` in aigen_objs). The objaverse subset is derived from Objaverse (individual scans carry their own CC-BY-family licences on the Objaverse side; the local repo does not list them). Treat all objects as CC BY 4.0: credit RoboCasa/NVIDIA dataset (and Objaverse) in the project README if redistributed; if you only reference them in place (no copying into a published repo), the practical obligation is lower. Verify on the HF dataset card before publishing anything that bundles these assets.
 - mujoco_menagerie `franka_emika_panda`: Apache-2.0 (its `LICENSE`, README line 62). Original Franka meshes are (c) Franka Emika/Franka Robotics under that licence.
 - robosuite assets: MIT (robosuite repo).

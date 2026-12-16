@@ -87,6 +87,26 @@ def load_rows(path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def load_many(paths) -> list[dict]:
+    """Rows of several CSVs (e.g. this machine's runs/results.csv + exported results/*/results.csv). A run that
+    appears in more than one file (local + its export) is counted once, from the first file."""
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for p in paths:
+        new = [r for r in load_rows(Path(p)) if not r.get("run_id") or r["run_id"] not in seen]
+        rows += new
+        seen |= {r["run_id"] for r in new if r.get("run_id")}
+    return rows
+
+
+def harness_mismatches(groups: list[dict]) -> list[str]:
+    """Tasks whose groups were measured with different harness versions (not directly comparable)."""
+    shas: dict[str, set] = {}
+    for g in groups:
+        shas.setdefault(f"{g['task']} [{g.get('profile') or '-'}]", set()).add(g.get("harness_sha") or "-")
+    return sorted(t for t, s in shas.items() if len(s) > 1)
+
+
 def _b(v) -> bool:
     return str(v).strip().lower() in ("true", "1", "yes")
 
@@ -112,7 +132,7 @@ def row_valid(r: dict) -> bool:
     return str(r.get("runner_stop_reason", "")).strip() not in INVALID_STOP_REASONS
 
 
-GROUP_KEYS = ("client", "model", "model_resolved", "effort", "capabilities", "profile", "harness_sha", "task")
+GROUP_KEYS = ("client", "model", "model_resolved", "effort", "capabilities", "profile", "harness_sha", "task", "host")
 
 
 def _group_value(r: dict, k: str) -> str:
@@ -192,17 +212,22 @@ def format_table(groups: list[dict]) -> str:
                      _fmt(g["mean_finish_attempts"]), _fmt(g["mean_tool_calls"]), _fmt(g["mean_shell_commands"]),
                      _fmt(g["mean_wall_s"], "int"),
                      _fmt(g["mean_cost_usd"], "usd"), _fmt(g["mean_total_tokens"], "k"), str(g["integrity_issues"])])
+    if any(g.get("host") for g in groups):      # exported results of several machines
+        headers.insert(0, "host")
+        for r, g in zip(rows, groups):
+            r.insert(0, g.get("host") or "(local)")
     widths = [max(len(h), *(len(r[i]) for r in rows)) if rows else len(h) for i, h in enumerate(headers)]
     line = lambda cells: "| " + " | ".join(c.ljust(w) for c, w in zip(cells, widths)) + " |"
     sep = "|" + "|".join("-" * (w + 2) for w in widths) + "|"
     return "\n".join([line(headers), sep] + [line(r) for r in rows])
 
 
-def report(csv_path: Path, *, only_clean: bool = False, exclude_interactive: bool = False,
+def report(csv_path: Path | list[Path], *, only_clean: bool = False, exclude_interactive: bool = False,
            include_invalid: bool = False) -> str:
-    rows = load_rows(csv_path)
+    paths = list(csv_path) if isinstance(csv_path, (list, tuple)) else [csv_path]
+    rows = load_many(paths)
     if not rows:
-        return f"no rows in {csv_path}"
+        return f"no rows in {', '.join(map(str, paths))}"
     groups = aggregate(rows, only_clean=only_clean, exclude_interactive=exclude_interactive,
                        include_invalid=include_invalid)
     n_invalid = sum(1 for r in rows if not row_valid(r))
@@ -213,6 +238,10 @@ def report(csv_path: Path, *, only_clean: bool = False, exclude_interactive: boo
     if n_invalid:
         notes += (f"\n{n_invalid} invalid trial(s) (interrupted / server died / API or login error / no tool call) "
                   + ("INCLUDED (--include-invalid)." if include_invalid else "left out; --include-invalid shows them."))
+    mixed = harness_mismatches(groups)
+    if mixed:
+        notes += ("\nWARNING: different harness versions (harness column) were used for: " + ", ".join(mixed)
+                  + ". Compare models only between rows with the same harness value.")
     if not groups:
         return "no valid rows (use --include-invalid)\n\n" + notes
     return format_table(groups) + "\n\n" + notes

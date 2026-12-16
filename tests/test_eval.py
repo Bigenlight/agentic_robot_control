@@ -495,6 +495,13 @@ def test_codex_prompt_audit():
     text = " | ".join(problems)
     assert len(problems) == 4 and ".agents/skills" in text and "codex_apps" in text and "sub-agent" in text \
         and "/home/u" in text
+    # newer models get a generic text about apps ("the `codex_apps` MCP", a template link): a mention, not a leak
+    mention = items()
+    mention[1]["content"][0]["text"] += "\nFormat `[$app-name](app://{{connector_id}})`. An app is a set of MCP tools within the `codex_apps` MCP."
+    m = isolation.audit_codex_prompt_input(mention)
+    assert m["codex_apps_mentioned"] and not m["codex_apps"] and isolation.codex_audit_problems(m, home, ws)[0] == []
+    mention[1]["content"][0]["text"] += "\n- [$gmail](app://connector_123)"                      # a concrete app link: leak
+    assert isolation.codex_audit_problems(isolation.audit_codex_prompt_input(mention), home, ws)[0]
     bundled = isolation.audit_codex_prompt_input(items(skills_roots=[str(home / "skills/.system")], skills=["imagegen"]))
     p2, w2 = isolation.codex_audit_problems(bundled, home, ws)
     assert p2 == [] and "imagegen" in w2[0]                                    # bundled skills: warning only
@@ -549,6 +556,8 @@ def test_validity_and_progress():
     assert run_agent.assess_validity({**ok, "result_is_error": True, "result_subtype": "error_max_turns"})[0] is True
     assert run_agent.assess_validity({**ok, "api_error_status": 529}) == (False, ["api_error"])
     assert run_agent.assess_validity({**ok, "api_error_status": 529, "success": True})[0] is True
+    assert parse_logs.api_error_in(["Your access token could not be refreshed because your refresh token was already used. "
+                                    "Please log out and sign in again."])
     cx = {"client": "codex", "runner_stop_reason": "agent_exited", "n_agent_tool_calls": 0, "n_tool_calls": {},
           "n_turn_failed": 1}
     assert run_agent.assess_validity(cx) == (False, ["no_tool_calls"])
@@ -609,6 +618,39 @@ def test_report_aggregation_and_csv_schema_change():
         assert clean[("sonnet", "t/a")]["trials"] == 2
         table = report.report(p)
         assert "2/3 (67%)" in table and "$2.00" in table and "median TTS s" in table
+
+
+def test_export_and_multi_machine_report():
+    from arc.eval.export import export
+    with tempfile.TemporaryDirectory() as td:
+        runs = Path(td) / "runs"
+        home = str(Path.home())
+        for rid, sha in (("r1", "h1"), ("r2", "h1")):
+            (runs / rid).mkdir(parents=True)
+            (runs / rid / "trace.jsonl").write_text(json.dumps({"tool": "observe", "text": f"{home}/x"}) + "\n")
+            (runs / rid / "agent_events.jsonl").write_text("private")
+            report.append_csv(runs / "results.csv", dict(_row(run_id=rid, harness_sha=sha, success=True,
+                                                              time_to_success_s=10), run_dir=f"{home}/runs/{rid}"))
+        (runs / "r1" / "replay.mp4").write_bytes(b"v")
+        out = Path(td) / "out"
+        assert export(runs, out, "pc1")["rows"] == 2
+        everything = "".join(p.read_text() for p in out.rglob("*") if p.is_file() and p.suffix != ".mp4")
+        assert home not in everything and "private" not in everything
+        assert (out / "videos" / "r1.mp4").is_file() and not (out / "videos" / "r2.mp4").exists()
+        rows = report.load_rows(out / "results.csv")
+        assert {r["host"] for r in rows} == {"pc1"} and "run_dir" not in rows[0]
+        # local CSV + its own export: no double counting; another machine with another harness: warned about
+        assert sum(g["trials"] for g in report.aggregate(report.load_many([runs / "results.csv", out / "results.csv"]))) == 2
+        other = Path(td) / "other.csv"
+        report.append_csv(other, dict(_row(run_id="r9", client="codex", model="m", harness_sha="h2"), host="pc2"))
+        text = report.report([out / "results.csv", other])
+        assert "pc1" in text and "pc2" in text and "WARNING: different harness" in text
+        assert "WARNING" not in report.report(out / "results.csv")
+        try:
+            export(runs, out, "pc1", ["nope"])
+            raise AssertionError("unknown run id accepted")
+        except ValueError:
+            pass
 
 
 def test_report_validity_grouping_and_progress():

@@ -251,7 +251,12 @@ def audit_codex_prompt_input(items: list) -> dict:
         "skill_roots": [p for _, p in re.findall(r"`(r\d+)` = `([^`]+)`", skills_block)],
         "skills": re.findall(r"^- ([A-Za-z0-9_.:-]+): ", skills_block, flags=re.M),
         "deferred_namespaces": re.findall(r"^- (\S+?):", deferred, flags=re.M),
-        "codex_apps": "codex_apps" in blob,
+        # A connector is exposed if one of its tools/namespaces (mcp__codex_apps__gmail...) or a concrete app link is
+        # visible. The server-sent instructions of newer models explain apps in general ("the `codex_apps` MCP",
+        # "app://{{connector_id}}") even when none is available: that text alone is only a mention.
+        "codex_apps": bool(re.search(r"mcp__codex_apps|app://(?![{<])", blob)
+                           or any("codex_apps" in t for t in tools + nested)),
+        "codex_apps_mentioned": "codex_apps" in blob,
         "subagent_tools": sorted({t.split(".")[-1] for t in tools + nested
                                   if t.startswith("collaboration.") or t.split(".")[-1] in CODEX_SUBAGENT_TOOLS}),
         "multi_agent_instructions": "<multi_agent_role>" in text or "multi_agent.role_instructions" in kinds,

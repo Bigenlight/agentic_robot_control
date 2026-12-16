@@ -41,10 +41,9 @@ from arc.control.motion import (  # noqa: E402
 )
 from arc.robots.base import RobotSpec, mat_to_quat_wxyz, topdown_quat, yaw_of_tcp, yaw_quat_wxyz  # noqa: E402
 
-PANDA_XML = Path("~/workspace/mujoco_menagerie/franka_emika_panda/panda.xml").expanduser()
-OGB_DESC = Path(
-    "~/miniconda3/envs/ogbench-render/lib/python3.11/site-packages/ogbench/manipspace/descriptions"
-).expanduser()
+ASSETS = Path(__file__).resolve().parents[1] / "assets"      # unmodified copies of menagerie / OGBench files
+PANDA_XML = ASSETS / "tabletop" / "panda" / "panda.xml"
+OGB_DESC = ASSETS / "cube_triple"
 
 TIMESTEP = 0.002
 CONTROL_DT = 0.02
